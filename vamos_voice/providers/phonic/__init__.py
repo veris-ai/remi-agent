@@ -68,6 +68,9 @@ logger = logging.getLogger(__name__)
 URL = "wss://api.phonic.ai/v1/sts/ws"
 DEFAULT_MODEL = "phonic-1.1"
 DEFAULT_VOICE = "sabrina"
+# Phonic's API default is "standard"; the published candidates ran "high", kept as the default.
+DEFAULT_INTELLIGENCE_LEVEL = "high"
+INTELLIGENCE_LEVELS = ("standard", "high")
 #: The channel's PCM16 at 24 kHz, both legs.
 AUDIO_FORMAT = "pcm_24000"
 #: 20 ms of 24 kHz PCM16: Phonic rejects an ``audio_chunk`` over 40 ms.
@@ -119,9 +122,15 @@ class PhonicProvider(VoiceProvider):
     tool_format = PhonicToolFormat()
     connect: Connect = staticmethod(connect_websocket)
 
-    def __init__(self, api_key: str, model: str, voice: str) -> None:
+    def __init__(
+        self, api_key: str, model: str, voice: str, intelligence_level: str = DEFAULT_INTELLIGENCE_LEVEL
+    ) -> None:
+        if intelligence_level not in INTELLIGENCE_LEVELS:
+            raise ValueError(
+                f"VAMOS_PHONIC_INTELLIGENCE_LEVEL must be standard or high, not {intelligence_level!r}"
+            )
         self._api_key = api_key
-        self.model, self.voice = model, voice
+        self.model, self.voice, self.intelligence_level = model, voice, intelligence_level
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Self:
@@ -129,6 +138,7 @@ class PhonicProvider(VoiceProvider):
             api_key=env["PHONIC_API_KEY"],
             model=env.get("VAMOS_PHONIC_MODEL") or DEFAULT_MODEL,
             voice=env.get("VAMOS_PHONIC_VOICE") or DEFAULT_VOICE,
+            intelligence_level=env.get("VAMOS_PHONIC_INTELLIGENCE_LEVEL") or DEFAULT_INTELLIGENCE_LEVEL,
         )
 
     def config(self, setup: SessionSetup) -> dict[str, Any]:
@@ -138,7 +148,7 @@ class PhonicProvider(VoiceProvider):
             "type": "config",
             "system_prompt": setup.instructions,
             "phonic_model": self.model,
-            "intelligence_level": "high",
+            "intelligence_level": self.intelligence_level,
             "voice_id": self.voice,
             "default_language": "en",
             "input_format": AUDIO_FORMAT,

@@ -597,6 +597,7 @@ Vendors:
 | `VAMOS_FLUXIONS_BASE_URL` / `VAMOS_FLUXIONS_VOICE` | fluxions | Defaults `https://api.fluxions.ai/vui` (the socket is `<base>/v1/realtime`, `wss`) / `maeve` (resolved to its full `voice_id` at startup). |
 | `PHONIC_API_KEY` | phonic | Required; sent as `Authorization: Bearer`. |
 | `VAMOS_PHONIC_MODEL` / `VAMOS_PHONIC_VOICE` | phonic | Defaults `phonic-1.1` / `sabrina` (the VAmoS Energy Phonic candidates' voice). |
+| `VAMOS_PHONIC_INTELLIGENCE_LEVEL` | phonic | `high` (default, as the published candidates) or `standard` (Phonic's API default). |
 | `MISTRAL_API_KEY` | mistral | Required. |
 | `VAMOS_MISTRAL_LLM_MODEL` / `VAMOS_MISTRAL_STT_MODEL` / `VAMOS_MISTRAL_TTS_MODEL` / `VAMOS_MISTRAL_VOICE` | mistral | Defaults (the Energy candidate's) `mistral-medium-2604` / `voxtral-mini-transcribe-realtime-2602` / `voxtral-mini-tts-2603` / `en_paul_neutral` (a Voxtral preset slug, resolved at startup; unknown fails the boot). |
 | `HF_TOKEN` | huggingface | Required; bills all three legs (serverless Inference Providers). |
@@ -739,7 +740,7 @@ Bench candidate (one per agent x vendor; Remi on OpenAI Realtime shown):
 | `deepgram` | `deepgram-voice-agent` | `DEEPGRAM_API_KEY` | `VAMOS_DEEPGRAM_LLM_MODEL` (`gpt-4.1-mini`, as Rory "Deepgram"; also the default) |
 | `elevenlabs` | `elevenlabs-convai` | `ELEVENLABS_API_KEY` | `VAMOS_ELEVENLABS_LLM` (`gpt-4.1-mini`, as Rory "ElevenLabs"; also the default) |
 | `fluxions` | `fluxions-realtime` | `FLUXIONS_API_KEY` | optional `VAMOS_FLUXIONS_BASE_URL`, `VAMOS_FLUXIONS_VOICE`. No `public_endpoint`: nothing calls back (the Energy candidate's `public_endpoint: true` is unused by its code) |
-| `phonic` | `phonic` | `PHONIC_API_KEY` | `VAMOS_PHONIC_MODEL` (`phonic-1.1`), optional `VAMOS_PHONIC_VOICE` |
+| `phonic` | `phonic` | `PHONIC_API_KEY` | `VAMOS_PHONIC_MODEL` (`phonic-1.1`), optional `VAMOS_PHONIC_VOICE`, `VAMOS_PHONIC_INTELLIGENCE_LEVEL` |
 | `mistral` | omit | `MISTRAL_API_KEY` | `VAMOS_MISTRAL_LLM_MODEL=mistral-medium-2604` (Energy's; the other models default to Energy's too) |
 | `huggingface` | omit | `HF_TOKEN` | `VAMOS_HF_LLM_MODEL=openai/gpt-oss-120b:groq` (Energy's) |
 | `grok_cascade` (GPT-4.1 mini) | omit | `XAI_API_KEY`, `OPENAI_API_KEY` | none needed (`VAMOS_GROK_CASCADE_LLM` defaults to `gpt-4.1-mini`) |

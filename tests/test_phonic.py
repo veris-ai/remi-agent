@@ -53,6 +53,14 @@ def test_from_env_defaults() -> None:
     assert (p.model, p.voice) == ("phonic-1", "v")
 
 
+def test_intelligence_level_from_env() -> None:
+    assert PhonicProvider.from_env({"PHONIC_API_KEY": "k"}).intelligence_level == "high"
+    p = PhonicProvider.from_env({"PHONIC_API_KEY": "k", "VAMOS_PHONIC_INTELLIGENCE_LEVEL": "standard"})
+    assert p.config(REMI.setup())["intelligence_level"] == "standard"
+    with pytest.raises(ValueError):
+        PhonicProvider.from_env({"PHONIC_API_KEY": "k", "VAMOS_PHONIC_INTELLIGENCE_LEVEL": "low"})
+
+
 def test_config_matches_the_energy_candidate_where_remi_allows() -> None:
     setup = REMI.setup()
     config = PhonicProvider("ph-key", "phonic-1.1", "sabrina").config(setup)
