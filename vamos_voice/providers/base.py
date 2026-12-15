@@ -12,9 +12,9 @@ by every provider:
 - ``inbound`` / ``outbound``: caller audio in (forwarded once the provider binds
   its vendor send and runs the pump) and agent audio out (dropped until the
   callee has spoken; then the agent's playback buffer: written at most
-  ``PLAYBACK_LEAD_S`` ahead of real time, the rest queued and dropped on
-  barge-in, and what was written tracked for barge-in truncation and for
-  hanging up after the last words).
+  ``PLAYBACK_LEAD_S`` ahead of real time, the rest queued (dropped on barge-in
+  by a provider that clears it), and what was written tracked for barge-in
+  truncation and for hanging up after the last words).
 
 A provider owns only what is genuinely vendor-specific: the wire protocol, the
 tool-format conversion, how it requests an opening turn, and how it maps
@@ -352,12 +352,13 @@ class OutboundAudio:
         dropped = self._drop_queue()
         for item_id, ms in dropped.items():
             heard = self.heard_ms(item_id)
+            words = (
+                ""
+                if said is None
+                else f"; about the words not heard: {unheard_words(said.get(item_id, ''), heard, heard + ms)!r}"
+            )
             logger.info(
-                "interruption: %d ms of item %s dropped, %d ms of it heard; about the words not heard: %r",
-                ms,
-                item_id,
-                heard,
-                unheard_words((said or {}).get(item_id, ""), heard, heard + ms),
+                "interruption: %d ms of item %s dropped, %d ms of it heard%s", ms, item_id, heard, words
             )
         return dropped
 
