@@ -56,8 +56,8 @@ async def _started_call(
 
 
 async def _barge_in(provider, script_cls) -> tuple[list[dict], int]:
-    """Three seconds of reply at once, then the caller cuts in: the truncates sent, and the ms of
-    the reply still accepted (written or queued) at the barge-in."""
+    """Three seconds of reply at once, then the caller cuts in, then one more second of the same
+    item arrives: the truncates sent, and the ms of the reply still accepted (written or queued)."""
     sock = FakeVendorSocket()
     script = script_cls(sock)
     provider.connect = sock.connector()
@@ -74,6 +74,13 @@ async def _barge_in(provider, script_cls) -> tuple[list[dict], int]:
     await asyncio.sleep(0.05)
     assert line.sent, "the reply reached the caller"
     sock.push({"type": "input_audio_buffer.speech_started", "item_id": "u2"})
+    sock.push(
+        {
+            "type": "response.output_audio.delta",
+            "item_id": "itemA",
+            "delta": base64.b64encode(ONE_SECOND).decode(),
+        }
+    )
     await asyncio.sleep(0.05)
     accepted = call.outbound.sent_ms("itemA")
     task.cancel()
@@ -81,10 +88,12 @@ async def _barge_in(provider, script_cls) -> tuple[list[dict], int]:
     return [f for f in sock.sent if f.get("type") == "conversation.item.truncate"], accepted
 
 
-async def test_barge_in_sends_no_truncate_to_grok_and_drops_nothing() -> None:
+async def test_barge_in_sends_no_truncate_to_grok_but_drops_the_rest_of_the_reply() -> None:
     truncates, accepted = await _barge_in(GrokVoiceProvider("k", "m", "eve"), GrokScript)
-    assert truncates == []
-    assert accepted == 3000, "Grok keeps the whole reply in its context: all of it is still to be heard"
+    assert truncates == [], "xAI documents conversation.item.truncate as unsupported"
+    assert accepted == 2000, (
+        "the queued second and the late one were dropped, as a phone gateway's clear would"
+    )
 
 
 async def test_barge_in_still_truncates_on_openai() -> None:

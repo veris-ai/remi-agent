@@ -4,15 +4,15 @@ The bench's ``voice_ws`` caller plays every byte of agent audio it receives and
 has no message that clears its buffer, so what is written is what is heard.
 Vendors stream faster than speech plays; these tests pin that ``OutboundAudio``
 plays at speaking speed: at most the lead ahead of real time, in order, never
-blocking the vendor's event loop. The agent's memory must hold exactly what the
-caller heard, so ``interrupted()`` drops nothing unless asked
-(``drop_unsent=True``, for a provider that then cuts the vendor's context to
-``heard_ms``).
+blocking the vendor's event loop. On barge-in ``interrupted(drop_unsent=True)``
+drops what is queued, as a phone gateway's clear would, and logs it;
+``interrupted()`` drops nothing (providers not yet moved to the clear).
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -107,7 +107,7 @@ async def test_audio_streamed_faster_than_real_time_leaves_at_speaking_pace_in_o
 
 
 async def test_an_interruption_drops_nothing_unless_asked() -> None:
-    """A vendor that keeps in its context everything it sent has all of it heard."""
+    """Without ``drop_unsent`` the whole reply still plays."""
     out, line, _clock = outbound()
     sent = [piece(i) for i in range(30)]
     for pcm in sent:
@@ -139,6 +139,26 @@ async def test_drop_unsent_drops_only_what_was_not_written_and_the_written_audio
     assert line.sent[-1] != piece(99)
     await out.drain()
     assert line.sent[-1] == piece(99) and line.at[-1] == pytest.approx(written / 1000 - PLAYBACK_LEAD_S)
+
+
+async def test_a_drop_is_logged_with_its_ms_and_about_the_words_the_caller_did_not_hear(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """The audit trail for a vendor whose context keeps the dropped words: what it thinks it said
+    that the caller never heard, estimated from the item's transcript by audio time."""
+    caplog.set_level(logging.INFO, logger="vamos_voice.providers.base")
+    out, _line, _clock = outbound()
+    for i in range(30):
+        await out.send(piece(i), "a")
+    assert out.heard_ms("a") == 1100, "the 1 s lead plus the first piece"
+
+    said = {"a": "one two three four five six seven eight nine ten"}
+    assert out.interrupted(drop_unsent=True, said=said) == {"a": 1900}
+
+    (record,) = [r for r in caplog.records if "interruption" in r.getMessage()]
+    message = record.getMessage()
+    assert "1900 ms of item a dropped" in message and "1100 ms of it heard" in message
+    assert message.endswith("'five six seven eight nine ten'"), "4 of 10 words heard (1100 of 3000 ms)"
 
 
 def real_outbound() -> tuple[OutboundAudio, FakeLine]:

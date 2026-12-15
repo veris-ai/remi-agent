@@ -10,11 +10,10 @@ pin what the provider still does itself:
   they wait for it, and one refused with ``conversation_already_has_active_response``
   is sent again when the running one ends.
 - No custom turn gating: the provider never answers a caller turn itself and
-  never cancels a response. The model's context holds exactly what the caller
-  heard (everything written to the line): on speech, OpenAI's playback stops
-  (queued agent audio and the rest of the interrupted item are dropped) and its
-  context is truncated to what was written; Grok, which cannot truncate, keeps
-  its whole reply in context, so nothing of it is dropped.
+  never cancels a response. On speech, playback stops as a phone gateway's
+  clear would (queued agent audio and the rest of the interrupted item are
+  dropped). OpenAI's context is then truncated to what was written; Grok, which
+  cannot truncate, keeps its whole reply in context.
 """
 
 from __future__ import annotations
@@ -239,9 +238,9 @@ async def test_barge_in_after_a_reply_written_in_full_truncates_nothing(audio_do
     await stop(task)
 
 
-async def test_grok_barge_in_drops_nothing_and_sends_no_truncate() -> None:
-    """Grok keeps its whole reply in its context and cannot be told otherwise, so the caller hears
-    all of it: queued audio and what Grok still sends after the caller cut in both play."""
+async def test_grok_barge_in_drops_the_rest_of_the_reply_and_sends_no_truncate() -> None:
+    """Grok cannot be told what the caller heard, but the caller stops hearing it as on a phone
+    line: queued audio and what Grok still sends after the caller cut in are both dropped."""
     sock, vendor, line, call, task = await start(grok_call)
     await answered(line)
     vendor.turn(0, 200)  # the callee spoke: agent audio may leave
@@ -252,9 +251,8 @@ async def test_grok_barge_in_drops_nothing_and_sends_no_truncate() -> None:
     vendor.audio(reply, ms=100, pieces=5)
     await asyncio.sleep(0.3)
     assert sent(sock, "conversation.item.truncate") == [], "xAI documents truncate as unsupported"
-    assert call.outbound.sent_ms(f"i{reply}") == 3500, "nothing was dropped"
     written = line_ms(line)
-    assert call.outbound.heard_ms(f"i{reply}") == written < 3500, "still playing at speaking pace"
+    assert call.outbound.sent_ms(f"i{reply}") == call.outbound.heard_ms(f"i{reply}") == written < 3000
     await stop(task)
 
 
