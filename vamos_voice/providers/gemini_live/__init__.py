@@ -23,6 +23,13 @@ speaks first, the opening is requested with a text turn carrying the policy's
 ``opening_note`` (labelled as a call-system note so the judge never mistakes
 it for the caller): the Live API has no other way to ask for a turn.
 
+Interruption: Gemini streams faster than speech plays, so at a barge-in most of
+the reply may still be queued in ``OutboundAudio``. On ``interrupted`` the queue
+is dropped, as a phone gateway's clear would, and the turn ends. The Live API
+has no way to cut the model's context to what the caller heard, so it may hold
+a few seconds the caller never heard; each drop is logged with about those
+words, from the output transcription.
+
 Tools: each ``toolCall``'s function calls run in order through dispatch as it
 arrives, and one ``toolResponse`` carries their true results, before the next
 server message is read. When caller speech interrupts a turn whose calls are
@@ -165,6 +172,7 @@ class _GeminiCall:
     def __init__(self, provider: GeminiLiveProvider, ws: Any, call: CallRuntime) -> None:
         self.provider, self.ws, self.call = provider, ws, call
         self.turn = 0
+        self.said: dict[str, str] = {}  # Gemini's output transcription of each turn
         self.resampler = Resampler(CHANNEL_RATE_HZ, INPUT_RATE_HZ)
         #: Every function call this call ran, by id: (tool name, whether it returned an error).
         self.ran: dict[str | None, tuple[str, bool]] = {}
@@ -222,8 +230,12 @@ class _GeminiCall:
             blob = part.get("inlineData") or {}
             if blob.get("data"):
                 await call.outbound.send(base64.b64decode(blob["data"]), f"turn{self.turn}")
+        if text := (content.get("outputTranscription") or {}).get("text"):
+            item = f"turn{self.turn}"
+            self.said[item] = self.said.get(item, "") + text
         if content.get("interrupted"):
-            call.outbound.interrupted()
+            call.outbound.interrupted(drop_unsent=True, said=self.said)
+            self.turn += 1  # the next reply is a new item
         if "toolCall" in message:
             await self.run_tools(message["toolCall"].get("functionCalls", []))
             if call.session.ended:

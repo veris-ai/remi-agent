@@ -8,6 +8,7 @@ whose tool calls are pending, by which time they have run and been answered.
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 from typing import Any
 
@@ -70,3 +71,51 @@ async def test_a_cancelled_call_that_already_ran_is_logged_and_its_true_result_s
     assert "fc_verify (verify_caller: already run and answered with an error)" in message
     assert "fc_unseen (not run by this call)" in message
     assert CARD not in caplog.text and "not verified" not in caplog.text, "no arguments or results"
+
+
+ONE_SECOND = b"\x00\x01" * 24_000
+
+
+def say(sock: FakeVendorSocket, words: str) -> None:
+    """One second of the agent's reply, with its piece of Gemini's output transcription."""
+    data = base64.b64encode(ONE_SECOND).decode()
+    sock.push(
+        {
+            "serverContent": {
+                "modelTurn": {"parts": [{"inlineData": {"mimeType": "audio/pcm;rate=24000", "data": data}}]},
+                "outputTranscription": {"text": words},
+            }
+        }
+    )
+
+
+async def test_an_interruption_drops_the_queued_reply_and_logs_the_words_the_caller_did_not_hear(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Gemini streams faster than speech: at a barge-in, what is queued past the 1 s lead is dropped,
+    as a phone gateway's clear would. Each interrupted turn is logged on its own."""
+    caplog.set_level(logging.INFO, logger="vamos_voice.providers.base")
+    sock = FakeVendorSocket()
+    script = GeminiScript(sock)
+    line = FakeLine()
+    call = runtime(REMI, line, ScriptedSession())
+    task = asyncio.create_task(gemini_call(sock)["provider"].run_call(call))
+    await sock.wait_for(GeminiScript.is_setup)
+    script.ready()
+    sock.push({"serverContent": {"inputTranscription": {"text": "Hello?"}}})
+
+    for words in ("one two ", "three four ", "five six"):
+        say(sock, words)
+    sock.push({"serverContent": {"interrupted": True}})
+    await asyncio.sleep(0.05)
+    assert call.outbound.sent_ms("turn0") == 2000, "the queued third second was dropped"
+
+    say(sock, "seven eight")  # the next reply, queued behind what is still playing
+    sock.push({"serverContent": {"interrupted": True}})
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await call.outbound.close()
+
+    first, second = [r.getMessage() for r in caplog.records if "interruption" in r.getMessage()]
+    assert "1000 ms of item turn0 dropped" in first and first.endswith("'five six'")
+    assert "1000 ms of item turn1 dropped" in second and second.endswith("'seven eight'"), "its own turn only"

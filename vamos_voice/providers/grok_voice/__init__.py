@@ -28,9 +28,9 @@ veris-ai/rory-agent ``grok-voice/README.md``):
   ``response.cancel`` as unsupported. Under server VAD Grok stops generating
   on its own when the caller speaks, and the model's context ends where
   generation stopped, which runs ahead of what the caller heard (Grok streams
-  faster than real time). So on barge-in this provider sends nothing and only
-  marks the queued playout as interrupted; the context may hold up to a few
-  seconds of words the caller never heard.
+  faster than real time). On barge-in this provider drops the queued audio,
+  as a phone gateway's clear would, and sends nothing: the context may hold a
+  few seconds of words the caller never heard, logged with each drop.
 - **Turn taking** is Grok's own: its server VAD answers and interrupts.
 - **Opening turn** (``agent_first``): ``response.create`` with per-response
   ``instructions``, as for OpenAI; that field is documented.

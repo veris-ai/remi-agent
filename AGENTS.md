@@ -145,17 +145,19 @@ Pipecat closes with 1000, and a caller's `end` cancels the pipeline.
 receives at 1x (veris-sandbox `actor-service/app/actor/channels/voice_base.py`)
 and never drops queued agent speech when the caller talks over the agent;
 neither framing has a "clear" message. So what was written is what the
-caller heard (`OutboundAudio.heard_ms`), and **the agent's memory must hold
-exactly what the caller heard**. Most vendors stream faster than real time:
-`OutboundAudio` is the playback buffer a phone gateway would be, writing audio
-at most `PLAYBACK_LEAD_S` (1 s) ahead of real time while the rest waits in
-order. On the vendor's interruption signal, queued audio is dropped
-(`interrupted(drop_unsent=True)`) only by a provider that then cuts the
-vendor's context to `heard_ms`: OpenAI Realtime (`conversation.item.truncate`)
-and the in-pod cascade (its own history). A vendor that keeps in its context
-everything it sent and cannot be told what the caller heard (Grok, Gemini
-Live, the managed agents, the hosted orchestrators, gradbot) drops nothing:
-all of it plays (`interrupted()`), so its memory matches what was heard.
+caller heard (`OutboundAudio.heard_ms`). Most vendors stream faster than real
+time: `OutboundAudio` is the playback buffer a phone gateway would be, writing
+audio at most `PLAYBACK_LEAD_S` (1 s) ahead of real time while the rest waits
+in order. On the vendor's interruption signal a provider drops the queued audio
+(`interrupted(drop_unsent=True)`), as a phone gateway clears its buffer on
+barge-in (Twilio Media Streams `clear`), so the agent stops talking within the
+lead. Where it can, it then cuts the vendor's context to `heard_ms`: OpenAI
+Realtime (`conversation.item.truncate`) and the in-pod cascade (its own
+history). Grok and Gemini Live cannot be told what the caller heard, so their
+context may hold a few seconds the caller never heard, as on a real phone
+deployment; each drop is logged with about those words (from the vendor's
+output transcript). The managed agents, the hosted orchestrators and gradbot
+still drop nothing (`interrupted()`): all of it plays.
 Pipecat's transport plays the buffer's role itself: it writes at 1x (one 40 ms
 chunk per 40 ms), drops its unsent audio on an interruption, and keeps in its
 context only the text whose audio it wrote.
@@ -319,10 +321,9 @@ on every vendor; turn taking stays each vendor's own.
 Turn taking is the vendor's own: server VAD with `create_response` and
 `interrupt_response` on (OpenAI), Grok's VAD as documented. The provider never
 answers a caller turn itself and never cancels a response. On caller speech,
-OpenAI's playback stops (queued audio and the rest of the interrupted item are
-dropped) and its context is truncated to what was written to the line; Grok,
-which cannot truncate, keeps its whole reply in context, so nothing of it is
-dropped.
+playback stops (queued audio and the rest of the interrupted item are
+dropped). OpenAI's context is then truncated to what was written to the line;
+Grok, which cannot truncate, keeps its whole reply in context.
 Its own requests (tool results, the opening turn) are serialized: one asked for
 while a response is in flight waits for its `response.done` (requests
 coalesce), and one refused with `conversation_already_has_active_response` is
@@ -388,9 +389,9 @@ Remi, and document it here.
    `call.start.mark_callee_spoke()` on the vendor's first user-turn signal;
    send agent audio only via `call.outbound.send` (it never blocks: audio past
    the 1 s lead is queued) and call `call.outbound.interrupted()` on the
-   vendor's interruption signal; pass `drop_unsent=True` only if the provider
-   then cuts the vendor's context to `heard_ms` (the agent's memory must hold
-   exactly what the caller heard).
+   vendor's interruption signal, with `drop_unsent=True` (and the vendor's
+   transcript of each item as `said`, for the log) so the agent stops talking
+   as on a phone line; if the vendor can, cut its context to `heard_ms`.
 5. Route every tool call to `call.session.dispatch` and send its dict back;
    when `call.session.ended`, `await call.hang_up()`.
 6. Use `vamos_voice.providers.wire.connect_websocket` (the client the bench's
@@ -413,7 +414,7 @@ pin it in a test. Never send a frame the vendor documents as unsupported: an
 |---|---|---|---|---|---|
 | Where the tools go | `session.update` `tools` | same | `setup.tools` | the backend's `delegation.responses.tools`; the live model runs none and is told their names in its instructions (`live_instructions`, one line each), which OpenAI's live-prompting guide says it uses to decide what to hand off | the LLM service's tools |
 | Forced tool choice (never used: the screen pop needs none) | `response.create` `tool_choice` | **no** (undocumented) | **no** | on the backend only (left `"auto"`) | `tool_choice` on the SDK call |
-| Barge-in truncation (context cut to what was heard) | on `speech_started`: queued audio and the rest of the item dropped; `conversation.item.truncate` at `heard_ms` (what was written) when part of the item will not be heard (audio dropped, or still streaming); none for an item written in full and done | **no**: xAI lists truncate/cancel as unsupported. Grok stops generating itself on caller speech and keeps the reply in its context, so nothing is dropped: the caller hears all of it. `truncates_on_barge_in = False` | vendor-side (`START_OF_ACTIVITY_INTERRUPTS`); Gemini keeps in its history what it had sent, so nothing is dropped on `interrupted`; the tool calls pending at the barge-in come back in a `toolCallCancellation`, by then already run and answered: logged (ids, tool names, whether each returned an error), nothing undone, skipped or sent | **no** such event: full duplex, the live model stops itself (no signal, so audio already queued plays out) | Pipecat's interruption: its transport writes at 1x and drops what it has not sent; the context keeps the text whose audio was written |
+| Barge-in truncation (context cut to what was heard) | on `speech_started`: queued audio and the rest of the item dropped; `conversation.item.truncate` at `heard_ms` (what was written) when part of the item will not be heard (audio dropped, or still streaming); none for an item written in full and done | **no**: xAI lists truncate/cancel as unsupported. Grok stops generating itself on caller speech and keeps the reply in its context; queued audio and the rest of the item are still dropped, the drop logged with about the unheard words. `truncates_on_barge_in = False` | vendor-side (`START_OF_ACTIVITY_INTERRUPTS`); Gemini keeps in its history what it had sent; on `interrupted` the queued audio is dropped and logged with about the unheard words (output transcription); the tool calls pending at the barge-in come back in a `toolCallCancellation`, by then already run and answered: logged (ids, tool names, whether each returned an error), nothing undone, skipped or sent | **no** such event: full duplex, the live model stops itself (no signal, so audio already queued plays out) | Pipecat's interruption: its transport writes at 1x and drops what it has not sent; the context keeps the text whose audio was written |
 | Caller transcription (in the judge's trace) | `audio.input.transcription` (`gpt-4o-mini-transcribe`) | only with `transcription.model = "grok-transcribe"` (always sent) | `inputAudioTranscription` | always on (`session.input_transcript.delta`) | STT |
 | `TurnTaking` mapping | **none**: `server_vad` on OpenAI's defaults | **none**: `server_vad` on xAI's defaults | **none**: automatic activity detection on Gemini's defaults | **none**: no VAD settings exist | **none**: Silero `VADParams()`, Pipecat's default start strategies and Smart Turn v3 stop |
 | Turn management (who gets a reply, what may interrupt) | vendor: server VAD, `create_response`/`interrupt_response` on | vendor: server VAD | vendor | vendor | Pipecat, except that an interruption does not cancel a running tool call (Pipecat 1.12 would settle it as `CANCELLED`): its real result replaces `IN_PROGRESS` and, as after Pipecat's cancel, runs no inference |
@@ -766,7 +767,7 @@ configured so the actor waits for the agent's greeting.
 | One repo per agent; a new benchmark means copying the whole stack | One framework, one pack per agent; adding an agent touches no framework file (section 9). |
 | ~1,500 duplicated lines: 15 `web.py`, tool-surface copies, 13 Dockerfiles, Grok ≈ copy of OpenAI | One `server.py`, one dispatch path, one `Dockerfile` (`ARG AGENT` x `ARG VENDOR`), one Realtime-protocol base. |
 | Call start implemented 15 ways (greeting fields, TTS frames, instructed turns) | One `CallStartPolicy`, honoured by every provider; parity tests assert what each sends, for both policies. |
-| Vendor behaviour drift (barge-in truncation, VAD thresholds, date injection) | every vendor on its own turn-taking defaults (no shared numbers sent); `OutboundAudio` is the playback buffer of every vendor but Pipecat, whose transport plays that role (at most 1 s ahead of real time), and the agent's memory holds exactly what was heard: queued audio is dropped on an interruption only where the context is cut to `heard_ms` (what was written), and plays in full elsewhere; the date is rendered into one prompt. Parity tests assert the frames each vendor sends. |
+| Vendor behaviour drift (barge-in truncation, VAD thresholds, date injection) | every vendor on its own turn-taking defaults (no shared numbers sent); `OutboundAudio` is the playback buffer of every vendor but Pipecat, whose transport plays that role (at most 1 s ahead of real time), and queued audio is dropped on an interruption, as a phone gateway clears its buffer: the context is cut to `heard_ms` (what was written) where the vendor allows it (OpenAI Realtime, the cascades), and each drop is logged with about the unheard words where it cannot be (Grok, Gemini Live); the date is rendered into one prompt. Parity tests assert the frames each vendor sends. |
 | Parity tests that only checked module attributes | `tests/test_parity.py` runs each provider through scripted calls, agents x vendors. |
 | 73 unbounded `>=` deps, `uv:latest` | Every dependency bounded; `uv` and Python images pinned; `uv.lock` committed; `uv sync --locked`. |
 | Unauthenticated inbound webhooks / tunnels for hosted vendors | No tunnels. Only a provider's own `/vendor/<name>` routes, authenticated with a per-call secret and checked against the live call, dispatching through `CallSession`; Cartesia needs none (client tools on its socket). |
@@ -848,7 +849,7 @@ uv run ruff check . && uv run ruff format --check .
 - `tests/test_realtime_turns.py`: the Realtime call flow (nothing but the session at call start,
   vendor-native turn taking, a request refused for an active response, barge-in: OpenAI drops queued
   audio and the rest of the item and truncates at what was written only when part of the item will
-  not be heard; Grok drops nothing and sends no truncate).
+  not be heard; Grok drops the same, sends no truncate, and logs what it sent after the barge-in).
 - `tests/test_smoke_inbound.py`: the real server with the fake inbound agent over `/voice`.
 - `tests/test_hosted_vendors.py`: Vapi and Cartesia through scripted calls (fake socket,
   `httpx.MockTransport` for their REST APIs): the call held for the callee, Vapi's webhook

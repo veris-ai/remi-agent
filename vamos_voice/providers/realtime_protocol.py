@@ -26,14 +26,15 @@ audio goes straight out.
 
 Turns are the vendor's own: its server VAD decides when the caller has
 finished (and the vendor replies), and when the caller interrupts the agent
-(the vendor stops its response). The model's context must hold exactly what
-the caller heard: everything written to the line, since the ``voice_ws``
-caller plays every byte it receives. So on ``input_audio_buffer.speech_started``
-a vendor that truncates (OpenAI) gets what it asks of a client: playback stops
-(the agent audio still queued in ``OutboundAudio`` is dropped, and so is
-whatever the vendor still sends of the interrupted item) and the context is
-truncated to what was written. A vendor that cannot truncate (Grok) keeps its
-whole reply in its context, so nothing of it is dropped. Nothing here
+(the vendor stops its response). The caller hears everything written to the
+line, since the ``voice_ws`` caller plays every byte it receives. On
+``input_audio_buffer.speech_started`` playback stops, as a phone gateway's
+clear would: the agent audio still queued
+in ``OutboundAudio`` is dropped, and so is whatever the vendor still sends of
+the interrupted item. A vendor that truncates (OpenAI) then has its context
+truncated to what was written. A vendor that cannot (Grok) keeps its whole
+reply in its context, a few seconds the caller never heard; the drop is
+logged with about those words. Nothing here
 filters, gates or second-guesses caller audio: these agents are benchmark
 reference candidates, and background noise is a benchmark condition that
 measures the vendor.
@@ -56,8 +57,9 @@ from typing import Any, ClassVar
 
 import websockets
 
+from ..audio import pcm_ms
 from ..tools import ToolSpec
-from .base import CallRuntime, SessionSetup, VoiceProvider
+from .base import CallRuntime, SessionSetup, VoiceProvider, unheard_words
 from .wire import Connect, connect_websocket, dispatch_json_call, run_until_first_done
 
 logger = logging.getLogger(__name__)
@@ -118,6 +120,11 @@ class _RealtimeCall:
         self.audio_item: str | None = None
         self.audio_streaming = False  # more audio of ``audio_item`` may still come (not done yet)
         self.interrupted_item: str | None = None  # cut off by the caller: the rest of it is dropped
+        self.said: dict[str, str] = {}  # the vendor's transcript of each agent audio item
+        #: Of the interrupted item: ms dropped from the queue at the barge-in, and bytes the
+        #: vendor still sent after it (dropped too), logged once its audio is done.
+        self.queue_dropped_ms = 0
+        self.late_bytes = 0
         # Responses this provider asked for, oldest first (popped at response.created), what
         # the running one is for ("vendor" when the vendor's VAD started it), and the one
         # request waiting for it to finish.
@@ -158,11 +165,17 @@ class _RealtimeCall:
         if kind == "response.output_audio.delta":
             item = event.get("item_id", "")
             if item and item == self.interrupted_item:
+                self.late_bytes += len(base64.b64decode(event.get("delta", "")))
                 return False  # the caller cut in: the rest of this item never reaches the line
             self.audio_item, self.audio_streaming = item, True
             await call.outbound.send(base64.b64decode(event.get("delta", "")), item)
+        elif kind == "response.output_audio_transcript.delta":
+            item = event.get("item_id", "")
+            self.said[item] = self.said.get(item, "") + event.get("delta", "")
         elif kind == "response.output_audio.done":
             self.audio_streaming = False
+            if event.get("item_id") == self.interrupted_item:
+                self.log_late_drop()
         elif kind == "response.created":
             self.active = self.requested.popleft()[1] if self.requested else "vendor"
         elif kind == "input_audio_buffer.speech_started":
@@ -181,6 +194,25 @@ class _RealtimeCall:
             if error.get("code") == "conversation_already_has_active_response" and self.requested:
                 self.pending = self.pending or self.requested.popleft()
         return False
+
+    def log_late_drop(self) -> None:
+        """The interrupted item's audio is done: how much the vendor sent after the barge-in
+        (dropped), and about the words the caller never heard, from the now complete transcript."""
+        if not self.late_bytes:
+            return
+        item = self.interrupted_item
+        late_ms = int(pcm_ms(self.late_bytes))
+        heard = self.call.outbound.heard_ms(item)
+        total = heard + self.queue_dropped_ms + late_ms
+        logger.info(
+            "interruption: %d ms of item %s arrived after the interruption and were dropped "
+            "(%d ms heard, %d ms dropped from the queue); about the words not heard: %r",
+            late_ms,
+            item,
+            heard,
+            self.queue_dropped_ms,
+            unheard_words(self.said.get(item, ""), heard, total),
+        )
 
     # --- responses ---------------------------------------------------------------------------
 
@@ -222,26 +254,26 @@ class _RealtimeCall:
         return False
 
     async def barge_in(self) -> None:
-        """The caller talks over the agent (the vendor stops its response itself). The model's
-        context must hold exactly what the caller heard, and the caller hears everything written
-        to the line (the ``voice_ws`` caller plays every byte it receives).
+        """The caller talks over the agent (the vendor stops its response itself). Stop playback,
+        as a phone gateway's clear would: drop the agent audio still queued and whatever the vendor
+        still sends of the interrupted item. The caller hears what was already written (the
+        ``voice_ws`` caller plays every byte it receives).
 
-        A vendor that truncates (OpenAI): stop playback, dropping the agent audio still queued and
-        whatever the vendor still sends of the interrupted item, and truncate an item the caller
-        will not hear in full (queued audio was dropped, or its audio is still streaming) to what
-        was written. An item written in full whose audio is done was heard in full: nothing is sent.
+        A vendor that truncates (OpenAI): truncate an item the caller will not hear in full (queued
+        audio was dropped, or its audio is still streaming) to what was written. An item written in
+        full whose audio is done was heard in full: nothing is sent.
 
-        A vendor that cannot truncate (Grok) keeps in its context everything it generated, so
-        nothing is dropped: all of it reaches the caller."""
+        A vendor that cannot truncate (Grok) keeps in its context everything it generated: the
+        dropped words stay there, and are logged."""
         outbound = self.call.outbound
         item, self.audio_item = self.audio_item, None
-        if not self.provider.truncates_on_barge_in:
-            outbound.interrupted()  # nothing dropped: the vendor's context keeps the whole reply
-            return
-        dropped = outbound.interrupted(drop_unsent=True)
+        dropped = outbound.interrupted(drop_unsent=True, said=self.said)
         if not item:
             return  # no agent audio since the last barge-in
         self.interrupted_item = item
+        self.queue_dropped_ms, self.late_bytes = dropped.get(item, 0), 0
+        if not self.provider.truncates_on_barge_in:
+            return
         cut = [i for i, ms in dropped.items() if i and ms > 0]  # in playback order
         if self.audio_streaming and item not in cut:
             cut.append(item)

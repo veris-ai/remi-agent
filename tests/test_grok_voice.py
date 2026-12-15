@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
+
+import pytest
 
 from vamos_voice.providers.base import CallRuntime
 from vamos_voice.providers.grok_voice import API_KEY_ENV, GrokVoiceProvider
@@ -56,8 +59,8 @@ async def _started_call(
 
 
 async def _barge_in(provider, script_cls) -> tuple[list[dict], int]:
-    """Three seconds of reply at once, then the caller cuts in: the truncates sent, and the ms of
-    the reply still accepted (written or queued) at the barge-in."""
+    """Three seconds of reply at once, then the caller cuts in, then one more second of the same
+    item arrives: the truncates sent, and the ms of the reply still accepted (written or queued)."""
     sock = FakeVendorSocket()
     script = script_cls(sock)
     provider.connect = sock.connector()
@@ -74,6 +77,13 @@ async def _barge_in(provider, script_cls) -> tuple[list[dict], int]:
     await asyncio.sleep(0.05)
     assert line.sent, "the reply reached the caller"
     sock.push({"type": "input_audio_buffer.speech_started", "item_id": "u2"})
+    sock.push(
+        {
+            "type": "response.output_audio.delta",
+            "item_id": "itemA",
+            "delta": base64.b64encode(ONE_SECOND).decode(),
+        }
+    )
     await asyncio.sleep(0.05)
     accepted = call.outbound.sent_ms("itemA")
     task.cancel()
@@ -81,13 +91,47 @@ async def _barge_in(provider, script_cls) -> tuple[list[dict], int]:
     return [f for f in sock.sent if f.get("type") == "conversation.item.truncate"], accepted
 
 
-async def test_barge_in_sends_no_truncate_to_grok_and_drops_nothing() -> None:
+async def test_barge_in_sends_no_truncate_to_grok_but_drops_the_rest_of_the_reply() -> None:
     truncates, accepted = await _barge_in(GrokVoiceProvider("k", "m", "eve"), GrokScript)
-    assert truncates == []
-    assert accepted == 3000, "Grok keeps the whole reply in its context: all of it is still to be heard"
+    assert truncates == [], "xAI documents conversation.item.truncate as unsupported"
+    assert accepted == 2000, (
+        "the queued second and the late one were dropped, as a phone gateway's clear would"
+    )
 
 
 async def test_barge_in_still_truncates_on_openai() -> None:
     (truncate,), accepted = await _barge_in(openai_call(FakeVendorSocket())["provider"], OpenAIScript)
     assert truncate["item_id"] == "itemA" and truncate["audio_end_ms"] == 2000, "what reached the caller"
     assert accepted == 2000, "the queued second was dropped"
+
+
+async def test_grok_audio_after_the_interruption_is_logged_once_with_the_words_not_heard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Grok streams within the lead, so at a barge-in little may be queued; what it still sends
+    of the item is dropped too. Once the item's audio is done, one line says how much never
+    played and about the words, from the then complete transcript."""
+    caplog.set_level(logging.INFO, logger="vamos_voice.providers.realtime_protocol")
+    sock = FakeVendorSocket()
+    script = GrokScript(sock)
+    provider = GrokVoiceProvider("k", "m", "eve")
+    provider.connect = sock.connector()
+    _line, call, task = await _started_call(sock, provider, script)
+    script.callee_spoke()
+    second = base64.b64encode(ONE_SECOND).decode()
+    sock.push({"type": "response.output_audio.delta", "item_id": "itemA", "delta": second})
+    sock.push({"type": "response.output_audio_transcript.delta", "item_id": "itemA", "delta": "one two "})
+    await asyncio.sleep(0.05)
+    sock.push({"type": "input_audio_buffer.speech_started", "item_id": "u2"})
+    for words in ("three four ", "five six"):
+        sock.push({"type": "response.output_audio.delta", "item_id": "itemA", "delta": second})
+        sock.push({"type": "response.output_audio_transcript.delta", "item_id": "itemA", "delta": words})
+    sock.push({"type": "response.output_audio.done", "item_id": "itemA"})
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await call.outbound.close()
+
+    (record,) = [r for r in caplog.records if "after the interruption" in r.getMessage()]
+    message = record.getMessage()
+    assert "2000 ms of item itemA arrived after the interruption and were dropped" in message
+    assert "1000 ms heard" in message and message.endswith("'three four five six'")

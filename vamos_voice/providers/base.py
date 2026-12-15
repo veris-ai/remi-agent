@@ -12,8 +12,9 @@ by every provider:
 - ``inbound`` / ``outbound``: caller audio in (forwarded once the provider binds
   its vendor send and runs the pump) and agent audio out (dropped until the
   callee has spoken; then the agent's playback buffer: written at most
-  ``PLAYBACK_LEAD_S`` ahead of real time, the rest queued, and what was written
-  tracked for barge-in truncation and for hanging up after the last words).
+  ``PLAYBACK_LEAD_S`` ahead of real time, the rest queued (dropped on barge-in
+  by a provider that clears it), and what was written tracked for barge-in
+  truncation and for hanging up after the last words).
 
 A provider owns only what is genuinely vendor-specific: the wire protocol, the
 tool-format conversion, how it requests an opening turn, and how it maps
@@ -47,7 +48,7 @@ logger = logging.getLogger(__name__)
 MAX_DRAIN_S = 15.0
 #: How far ahead of real time agent audio is written to the caller's line (the in-pod cascade's and
 #: Fluxions' lead). The ``voice_ws`` caller plays every byte it receives, so audio beyond this waits in
-#: ``OutboundAudio``, where an interruption can still drop it (only where the vendor's context is cut to match).
+#: ``OutboundAudio``, where an interruption can still drop it.
 PLAYBACK_LEAD_S = 1.0
 #: Where a provider's own HTTP routes are mounted: ``/vendor/<provider name>/...``.
 VENDOR_ROUTE_PREFIX = "/vendor"
@@ -206,6 +207,15 @@ class _Item:
     playout_until: float = 0.0
 
 
+def unheard_words(text: str, heard_ms: int, total_ms: int) -> str:
+    """The tail of an item's transcript past what the caller heard, split by audio time: the
+    vendor's transcript carries no timings, so this is an estimate."""
+    words = text.split()
+    if total_ms <= 0:
+        return ""
+    return " ".join(words[round(len(words) * heard_ms / total_ms) :])
+
+
 class OutboundAudio:
     """Agent audio toward the caller: the call-start gate, then the agent's playback buffer.
 
@@ -214,9 +224,12 @@ class OutboundAudio:
     to the line will be heard. Most vendors stream faster than real time. So this is the playback
     buffer a phone gateway would be: audio is written at most ``PLAYBACK_LEAD_S`` ahead of real
     time and the rest waits here in order. What was written is what the caller hears
-    (``heard_ms``). The agent's memory must hold exactly what the caller heard, so queued audio is
-    dropped on the vendor's interruption (``interrupted(drop_unsent=True)``) only by a provider
-    that then cuts the vendor's context to ``heard_ms``; otherwise all of it plays.
+    (``heard_ms``). On the vendor's interruption a provider drops what is queued
+    (``interrupted(drop_unsent=True)``), as a phone gateway clears its buffer on barge-in (Twilio
+    Media Streams ``clear``), so the agent stops talking within the lead. A provider that can cuts
+    the vendor's context to ``heard_ms`` (OpenAI Realtime's truncate, the cascade's history);
+    one that cannot (Grok, Gemini Live) accepts that the context holds a few seconds the caller
+    never heard, and the drop is logged with about those words.
     """
 
     def __init__(
@@ -323,21 +336,30 @@ class OutboundAudio:
         item = self._items.get(item_id)
         return int(pcm_ms(item.n_bytes)) if item else 0
 
-    def interrupted(self, *, drop_unsent: bool = False) -> dict[str, int]:
+    def interrupted(
+        self, *, drop_unsent: bool = False, said: Mapping[str, str] | None = None
+    ) -> dict[str, int]:
         """The vendor's interruption signal (the caller talked over the agent).
 
-        The agent's memory must hold exactly what the caller heard. By default nothing is dropped:
-        a vendor that keeps in its own context everything it sent us, and cannot be told what the
-        caller heard, has all of it heard. ``drop_unsent=True`` drops the audio still queued
-        (accepted, not yet written) and returns how many ms of it each item lost; only for a
-        provider that then makes the vendor's context match ``heard_ms`` (OpenAI Realtime's
-        truncate, the cascade's history). What was written still plays at the caller either way,
-        so the playout clock runs on."""
+        ``drop_unsent=True`` drops the audio still queued (accepted, not yet written), as a phone
+        gateway's clear would, and returns how many ms of it each item lost. Each drop is logged
+        with what was heard of the item and, from ``said`` (the vendor's transcript of each item),
+        about the words the caller never heard: the audit trail for a vendor whose context still
+        holds them. By default nothing is dropped (providers not yet moved to the clear). What was
+        written still plays at the caller either way, so the playout clock runs on."""
         if not drop_unsent:
             return {}
         dropped = self._drop_queue()
-        if dropped:
-            logger.info("interruption: %d ms of queued agent audio dropped", sum(dropped.values()))
+        for item_id, ms in dropped.items():
+            heard = self.heard_ms(item_id)
+            words = (
+                ""
+                if said is None
+                else f"; about the words not heard: {unheard_words(said.get(item_id, ''), heard, heard + ms)!r}"
+            )
+            logger.info(
+                "interruption: %d ms of item %s dropped, %d ms of it heard%s", ms, item_id, heard, words
+            )
         return dropped
 
     async def drain(self) -> None:
