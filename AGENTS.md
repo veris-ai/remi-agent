@@ -767,7 +767,7 @@ configured so the actor waits for the agent's greeting.
 | One repo per agent; a new benchmark means copying the whole stack | One framework, one pack per agent; adding an agent touches no framework file (section 9). |
 | ~1,500 duplicated lines: 15 `web.py`, tool-surface copies, 13 Dockerfiles, Grok ≈ copy of OpenAI | One `server.py`, one dispatch path, one `Dockerfile` (`ARG AGENT` x `ARG VENDOR`), one Realtime-protocol base. |
 | Call start implemented 15 ways (greeting fields, TTS frames, instructed turns) | One `CallStartPolicy`, honoured by every provider; parity tests assert what each sends, for both policies. |
-| Vendor behaviour drift (barge-in truncation, VAD thresholds, date injection) | every vendor on its own turn-taking defaults (no shared numbers sent); `OutboundAudio` is the playback buffer of every vendor but Pipecat, whose transport plays that role (at most 1 s ahead of real time), and the agent's memory holds exactly what was heard: queued audio is dropped on an interruption only where the context is cut to `heard_ms` (what was written), and plays in full elsewhere; the date is rendered into one prompt. Parity tests assert the frames each vendor sends. |
+| Vendor behaviour drift (barge-in truncation, VAD thresholds, date injection) | every vendor on its own turn-taking defaults (no shared numbers sent); `OutboundAudio` is the playback buffer of every vendor but Pipecat, whose transport plays that role (at most 1 s ahead of real time), and queued audio is dropped on an interruption, as a phone gateway clears its buffer: the context is cut to `heard_ms` (what was written) where the vendor allows it (OpenAI Realtime, the cascades), and each drop is logged with about the unheard words where it cannot be (Grok, Gemini Live); the date is rendered into one prompt. Parity tests assert the frames each vendor sends. |
 | Parity tests that only checked module attributes | `tests/test_parity.py` runs each provider through scripted calls, agents x vendors. |
 | 73 unbounded `>=` deps, `uv:latest` | Every dependency bounded; `uv` and Python images pinned; `uv.lock` committed; `uv sync --locked`. |
 | Unauthenticated inbound webhooks / tunnels for hosted vendors | No tunnels. Only a provider's own `/vendor/<name>` routes, authenticated with a per-call secret and checked against the live call, dispatching through `CallSession`; Cartesia needs none (client tools on its socket). |
@@ -849,7 +849,7 @@ uv run ruff check . && uv run ruff format --check .
 - `tests/test_realtime_turns.py`: the Realtime call flow (nothing but the session at call start,
   vendor-native turn taking, a request refused for an active response, barge-in: OpenAI drops queued
   audio and the rest of the item and truncates at what was written only when part of the item will
-  not be heard; Grok drops nothing and sends no truncate).
+  not be heard; Grok drops the same, sends no truncate, and logs what it sent after the barge-in).
 - `tests/test_smoke_inbound.py`: the real server with the fake inbound agent over `/voice`.
 - `tests/test_hosted_vendors.py`: Vapi and Cartesia through scripted calls (fake socket,
   `httpx.MockTransport` for their REST APIs): the call held for the callee, Vapi's webhook
