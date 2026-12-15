@@ -161,6 +161,16 @@ async def test_a_drop_is_logged_with_its_ms_and_about_the_words_the_caller_did_n
     assert message.endswith("'five six seven eight nine ten'"), "4 of 10 words heard (1100 of 3000 ms)"
 
 
+async def test_a_drop_without_a_transcript_logs_no_words(caplog: pytest.LogCaptureFixture) -> None:
+    caplog.set_level(logging.INFO, logger="vamos_voice.providers.base")
+    out, _line, _clock = outbound()
+    for i in range(30):
+        await out.send(piece(i), "a")
+    out.interrupted(drop_unsent=True)
+    (record,) = [r for r in caplog.records if "interruption" in r.getMessage()]
+    assert record.getMessage() == "interruption: 1900 ms of item a dropped, 1100 ms of it heard"
+
+
 def real_outbound() -> tuple[OutboundAudio, FakeLine]:
     """On the real clock: the pump really waits."""
     line = FakeLine()

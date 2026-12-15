@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
+
+import pytest
 
 from vamos_voice.providers.base import CallRuntime
 from vamos_voice.providers.grok_voice import API_KEY_ENV, GrokVoiceProvider
@@ -100,3 +103,35 @@ async def test_barge_in_still_truncates_on_openai() -> None:
     (truncate,), accepted = await _barge_in(openai_call(FakeVendorSocket())["provider"], OpenAIScript)
     assert truncate["item_id"] == "itemA" and truncate["audio_end_ms"] == 2000, "what reached the caller"
     assert accepted == 2000, "the queued second was dropped"
+
+
+async def test_grok_audio_after_the_interruption_is_logged_once_with_the_words_not_heard(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Grok streams within the lead, so at a barge-in little may be queued; what it still sends
+    of the item is dropped too. Once the item's audio is done, one line says how much never
+    played and about the words, from the then complete transcript."""
+    caplog.set_level(logging.INFO, logger="vamos_voice.providers.realtime_protocol")
+    sock = FakeVendorSocket()
+    script = GrokScript(sock)
+    provider = GrokVoiceProvider("k", "m", "eve")
+    provider.connect = sock.connector()
+    _line, call, task = await _started_call(sock, provider, script)
+    script.callee_spoke()
+    second = base64.b64encode(ONE_SECOND).decode()
+    sock.push({"type": "response.output_audio.delta", "item_id": "itemA", "delta": second})
+    sock.push({"type": "response.output_audio_transcript.delta", "item_id": "itemA", "delta": "one two "})
+    await asyncio.sleep(0.05)
+    sock.push({"type": "input_audio_buffer.speech_started", "item_id": "u2"})
+    for words in ("three four ", "five six"):
+        sock.push({"type": "response.output_audio.delta", "item_id": "itemA", "delta": second})
+        sock.push({"type": "response.output_audio_transcript.delta", "item_id": "itemA", "delta": words})
+    sock.push({"type": "response.output_audio.done", "item_id": "itemA"})
+    await asyncio.sleep(0.05)
+    task.cancel()
+    await call.outbound.close()
+
+    (record,) = [r for r in caplog.records if "after the interruption" in r.getMessage()]
+    message = record.getMessage()
+    assert "2000 ms of item itemA arrived after the interruption and were dropped" in message
+    assert "1000 ms heard" in message and message.endswith("'three four five six'")
