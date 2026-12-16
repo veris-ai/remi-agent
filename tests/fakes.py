@@ -197,6 +197,10 @@ class ScriptedSession:
     """Records tool calls; end_call ends the call like the real session."""
 
     def __init__(self) -> None:
+        from vamos_voice.tools import ToolRegistry
+
+        self.registry = ToolRegistry()
+        self.state = object()
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.ended = False
 

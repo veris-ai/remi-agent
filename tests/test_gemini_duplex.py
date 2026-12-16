@@ -1,0 +1,128 @@
+"""Full duplex keeps audio moving during a tool call and accounts for one interaction."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from unittest.mock import Mock, patch
+
+import pytest
+
+from vamos_voice.audio import Resampler
+from vamos_voice.providers.gemini_duplex.trace import DuplexTrace
+
+from .fakes import HELLO, REMI, FakeLine, FakeVendorSocket, ScriptedSession, runtime
+from .test_parity import DuplexScript, duplex_call
+
+
+async def test_live_audio_during_tool_execution_and_redacted_trace():
+    sock, line = FakeVendorSocket(), FakeLine()
+    script = DuplexScript(sock)
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class Payment(ScriptedSession):
+        async def dispatch(self, name, args):
+            result = await super().dispatch(name, args)
+            if name == "add_payment_method":
+                started.set()
+                await release.wait()
+                return {"error": "refused"}
+            return result
+
+    session = Payment()
+    session.registry = REMI.agent().tools
+    provider = duplex_call(sock)["provider"]
+    with patch.object(DuplexTrace, "message") as messages:
+        task = asyncio.create_task(provider.run_call(runtime(REMI, line, session)))
+        config = await sock.wait_for(script.is_setup)
+        assert config["model"] == "gemini-live-duplex-1"
+        assert config["store"] is False
+        assert config["generation_config"] == {
+            "speech_config": [{"voice": "Puck", "language": "en-US"}],
+            "audio_config": {"input_stream": "audio/pcm;rate=16000"},
+        }
+        script.ready()
+        script.callee_spoke()
+        args = {"method": "card", "card_number": "4242424242424242", "cvc": "987"}
+        sock.push(
+            {"event_type": "function_call", "name": "add_payment_method", "call_id": "pay", "arguments": args}
+        )
+        await asyncio.wait_for(started.wait(), 3)
+        script.audio()
+        line.incoming.put_nowait(HELLO)
+        frame = await sock.wait_for(script.is_caller_audio)
+        assert base64.b64decode(frame["data"]) == Resampler(24000, 16000).process(HELLO)
+        assert line.sent
+        assert not any(f["event_type"] == "function_result" for f in sock.sent)
+        release.set()
+        result = await sock.wait_for(lambda f: f["event_type"] == "function_result")
+        assert result == {
+            "event_type": "function_result",
+            "call_id": "pay",
+            "name": "add_payment_method",
+            "is_error": True,
+            "result": {"error": "refused"},
+        }
+        script.tool_calls("end_call")
+        await asyncio.wait_for(task, 3)
+
+    assert session.calls == [("add_payment_method", args), ("end_call", {})]
+    assert line.closed
+    assert sock.sent[-1] == {"event_type": "interaction.complete"}
+    pay = next(
+        c.kwargs["call"] for c in messages.call_args_list if c.kwargs.get("call", {}).get("call_id") == "pay"
+    )
+    assert pay["arguments"] == {"method": "card", "card_number": "[redacted]", "cvc": "[redacted]"}
+    messages.assert_any_call("tool", json.dumps(result["result"]), result_id="pay")
+
+
+def test_final_captions_and_cumulative_usage():
+    tracer = Mock()
+    with patch("vamos_voice.providers.gemini_duplex.trace.trace.get_tracer", return_value=tracer):
+        trace = DuplexTrace({"model": "gemini-live-duplex-1", "system_instruction": "test", "tools": []})
+    trace.message = Mock()
+    trace.transcript({"event_type": "output.transcript.start", "source": "model", "transcript_id": "m"})
+    trace.transcript({"event_type": "output.transcript.start", "source": "user", "transcript_id": "u"})
+    for tid, kind, text in [
+        ("m", "interim", "old"),
+        ("m", "final", "Good "),
+        ("u", "final", "Hello"),
+        ("m", "final", "day"),
+    ]:
+        trace.transcript(
+            {
+                "event_type": "output.transcript.delta",
+                "transcript_id": tid,
+                "transcription_type": kind,
+                "text": text,
+            }
+        )
+    trace.transcript({"event_type": "output.transcript.stop", "transcript_id": "u"})
+    # A hang-up can end an unfinished caption. Emit the final parts once.
+    trace.usage = {
+        "total_input_tokens": 50,
+        "total_cached_tokens": 20,
+        "total_output_tokens": 8,
+        "total_thought_tokens": 13,
+    }
+    trace.close()
+    assert [c.args for c in trace.message.call_args_list] == [("user", "Hello"), ("assistant", "Good day")]
+    span = tracer.start_span.return_value
+    span.end.assert_called_once()
+    attrs = dict(c.args for c in span.set_attribute.call_args_list)
+    assert attrs["llm.token_count.prompt"] == 50
+    assert attrs["llm.token_count.prompt_details.cache_read"] == 20
+    assert attrs["llm.token_count.completion"] == 21
+    assert attrs["llm.token_count.completion_details.reasoning"] == 13
+
+
+@pytest.mark.parametrize("connected", [False, True])
+async def test_api_errors_propagate(connected):
+    sock = FakeVendorSocket()
+    provider = duplex_call(sock)["provider"]
+    if connected:
+        DuplexScript(sock).ready()
+    sock.push({"event_type": "error", "error": {"code": "quota_exceeded"}})
+    with pytest.raises(RuntimeError, match="quota_exceeded"):
+        await asyncio.wait_for(provider.run_call(runtime(REMI)), 3)

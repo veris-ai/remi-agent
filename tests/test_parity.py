@@ -60,6 +60,7 @@ def test_every_vendor_folder_is_covered_here() -> None:
     assert set(vendor_names()) == {
         "openai_realtime",
         "gemini_live",
+        "gemini_duplex",
         "grok_voice",
         "gpt_live",
         "pipecat",
@@ -88,6 +89,7 @@ STANDARD_KEYS = {
     "openai_realtime": ("OPENAI_API_KEY",),
     "gpt_live": ("OPENAI_API_KEY",),
     "gemini_live": ("GEMINI_API_KEY",),
+    "gemini_duplex": ("GEMINI_API_KEY",),
     "grok_voice": ("XAI_API_KEY",),
     "deepgram": ("DEEPGRAM_API_KEY",),
     "elevenlabs": ("ELEVENLABS_API_KEY",),
@@ -617,7 +619,84 @@ def fluxions_call(sock: FakeVendorSocket) -> dict[str, Any]:
     return {"provider": provider}
 
 
+class DuplexScript:
+    expected_vad = (None, None)
+    opens_in_setup = True
+
+    def __init__(self, sock):
+        self.sock, self.n = sock, 0
+
+    def ready(self):
+        self.sock.push({"event_type": "interaction.created", "interaction_id": "test"})
+
+    def audio(self):
+        self.sock.push(
+            {
+                "event_type": "output.audio.append",
+                "stream_id": "out_0",
+                "data": base64.b64encode(AGENT_AUDIO).decode(),
+            }
+        )
+
+    def callee_spoke(self):
+        self.sock.push({"event_type": "output.transcript.start", "transcript_id": "tr1", "source": "user"})
+        self.sock.push(
+            {
+                "event_type": "output.transcript.delta",
+                "transcript_id": "tr1",
+                "transcription_type": "final",
+                "text": "Hello?",
+            }
+        )
+        self.sock.push({"event_type": "output.transcript.stop", "transcript_id": "tr1"})
+
+    def tool_calls(self, *names):
+        for name in names:
+            self.n += 1
+            self.sock.push(
+                {"event_type": "function_call", "name": name, "call_id": str(self.n), "arguments": {}}
+            )
+
+    @staticmethod
+    def setup(frame):
+        return {
+            "instructions": frame["system_instruction"].partition("\n\n[Call system note,")[0],
+            "tools": {
+                d["name"]: (set(d["parameters"]["properties"]), set(d["parameters"]["required"]))
+                for d in frame["tools"]
+            },
+            "silence_ms": None,
+            "prefix_ms": None,
+            "transcribes_caller": True,
+        }
+
+    is_setup = staticmethod(lambda f: f["event_type"] == "interaction.create")
+    is_caller_audio = staticmethod(lambda f: f["event_type"] == "input.audio.append")
+    is_request = staticmethod(lambda f: "[Call system note," in f.get("system_instruction", ""))
+
+    @staticmethod
+    def check_opening(frame, case):
+        assert frame["system_instruction"] == case.setup().instructions + "\n\n" + case.policy.opening_note
+
+
+def duplex_call(sock):
+    from vamos_voice.providers.gemini_duplex import GeminiDuplexProvider
+
+    provider = GeminiDuplexProvider.from_env({"GEMINI_API_KEY": "test-key"})
+    provider.connect = sock.connector()
+    send = sock.send
+
+    async def respond(message):
+        await send(message)
+        if sock.sent[-1]["event_type"] == "interaction.complete":
+            sock.push({"event_type": "interaction.completed", "usage": {"total_audio_seconds": 1}})
+
+    sock.send = respond
+    return {"provider": provider}
+
+
 SOCKET_VENDORS = {
+    "gemini_duplex": (duplex_call, DuplexScript),
     "openai_realtime": (openai_call, OpenAIScript),
     "gemini_live": (gemini_call, GeminiScript),
     "grok_voice": (grok_call, GrokScript),
