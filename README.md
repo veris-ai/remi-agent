@@ -61,6 +61,7 @@ Every row is the same Remi. `VENDOR` is the image build argument.
 | `gpt_live` | OpenAI GPT-Live: full-duplex live model, tool use delegated to a backend model | `gpt-live-1` (backend `gpt-5.6-terra`) |
 | `openai_realtime` | OpenAI Realtime API: speech-to-speech | `gpt-realtime-2.1` or `gpt-realtime` |
 | `gemini_live` | Gemini Live API: speech-to-speech | `gemini-3.1-flash-live-preview` or `gemini-3.8-live` |
+| `gemini_duplex` | Google Live Interactions API, full-duplex speech | `gemini-live-duplex-1` |
 | `grok_voice` | xAI Grok speech-to-speech | `grok-voice-think-fast-2.0` |
 | `elevenlabs` | ElevenLabs Agents: hosted ASR, LLM and TTS | `gpt-4.1-mini` |
 | `vapi` | Vapi: hosted orchestrator (Deepgram, LLM, ElevenLabs) | `gpt-4.1-mini` |
@@ -109,6 +110,12 @@ docker run --rm -p 8008:8008 \
   remi-openai-realtime
 curl localhost:8008/health
 ```
+
+For [Gemini Live Duplex 1](https://ai.google.dev/gemini-api/docs/live-api/duplex),
+build with `--build-arg VENDOR=gemini_duplex` and supply `GEMINI_API_KEY` at runtime.
+The defaults are `VAMOS_GEMINI_MODEL=gemini-live-duplex-1` and `VAMOS_GEMINI_VOICE=Puck`.
+Keep sending PCM during silence. The model can listen and speak during a tool call,
+and the existing outbound gate gives the callee the first word.
 
 Remi needs its world to do anything useful: a Postgres collections database at
 `DATABASE_URL`, a Fineract ledger at `FINERACT_API_BASE`, and PayNearMe for
