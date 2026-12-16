@@ -26,6 +26,7 @@ remi = [
 # --- vendors (the speech-to-speech vendors need nothing beyond the core: raw websockets) ---
 openai_realtime = []
 gemini_live = []
+gemini_duplex = ["opentelemetry-api>=1.30,<2"]
 grok_voice = []
 gpt_live = []
 pipecat = [

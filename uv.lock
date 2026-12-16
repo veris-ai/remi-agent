@@ -1764,6 +1764,10 @@ elevenlabs = [
 fluxions = [
     { name = "httpx" },
 ]
+gemini-duplex = [
+    { name = "opentelemetry-api", version = "1.44.0", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-12-vamos-agents-livekit'" },
+    { name = "opentelemetry-api", version = "1.45.1", source = { registry = "https://pypi.org/simple" }, marker = "extra == 'extra-12-vamos-agents-grok-cascade' or extra == 'extra-12-vamos-agents-huggingface' or extra != 'extra-12-vamos-agents-livekit' or (extra == 'extra-12-vamos-agents-livekit' and extra == 'extra-12-vamos-agents-pipecat')" },
+]
 gradium = [
     { name = "gradbot" },
 ]
@@ -1836,13 +1840,14 @@ requires-dist = [
     { name = "openai", marker = "extra == 'grok-cascade'", specifier = ">=3.0,<4" },
     { name = "openai", marker = "extra == 'huggingface'", specifier = ">=3.0,<4" },
     { name = "openai", marker = "extra == 'pipecat'", specifier = ">=3.0,<4" },
+    { name = "opentelemetry-api", marker = "extra == 'gemini-duplex'", specifier = ">=1.30,<2" },
     { name = "pipecat-ai", extras = ["deepgram", "cartesia", "openai", "silero", "websocket"], marker = "extra == 'pipecat'", specifier = ">=1.12,<1.13" },
     { name = "psycopg", extras = ["binary"], marker = "extra == 'remi'", specifier = ">=3.3,<3.4" },
     { name = "pydantic", specifier = ">=2.13,<3" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54,<0.55" },
     { name = "websockets", specifier = ">=15,<18" },
 ]
-provides-extras = ["remi", "openai-realtime", "gemini-live", "grok-voice", "gpt-live", "pipecat", "deepgram", "elevenlabs", "fluxions", "mistral", "huggingface", "grok-cascade", "gradium", "vapi", "cartesia", "livekit", "silent"]
+provides-extras = ["remi", "openai-realtime", "gemini-live", "gemini-duplex", "grok-voice", "gpt-live", "pipecat", "deepgram", "elevenlabs", "fluxions", "mistral", "huggingface", "grok-cascade", "gradium", "vapi", "cartesia", "livekit", "silent"]
 
 [package.metadata.requires-dev]
 dev = [
