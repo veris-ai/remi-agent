@@ -10,6 +10,7 @@ from unittest.mock import Mock, patch
 import pytest
 
 from vamos_voice.audio import Resampler
+from vamos_voice.providers.gemini_duplex import DuplexCall
 from vamos_voice.providers.gemini_duplex.trace import DuplexTrace
 
 from .fakes import HELLO, REMI, FakeLine, FakeVendorSocket, ScriptedSession, runtime
@@ -126,3 +127,22 @@ async def test_api_errors_propagate(connected):
     sock.push({"event_type": "error", "error": {"code": "quota_exceeded"}})
     with pytest.raises(RuntimeError, match="quota_exceeded"):
         await asyncio.wait_for(provider.run_call(runtime(REMI)), 3)
+
+
+async def test_hangup_timeout_keeps_the_last_usage_and_propagates():
+    sock, line, tracer = FakeVendorSocket(), FakeLine(), Mock()
+    with patch("vamos_voice.providers.gemini_duplex.trace.trace.get_tracer", return_value=tracer):
+        trace = DuplexTrace({"model": "gemini-live-duplex-1", "system_instruction": "test", "tools": []})
+    call = DuplexCall(sock, runtime(REMI, line), trace)
+    sock.push({"event_type": "interaction.status_update", "usage": {"total_input_tokens": 242}})
+    await call.receive()
+
+    # The caller hangs up, but the vendor never acknowledges interaction.complete.
+    line.incoming.put_nowait(None)
+    with patch("asyncio.timeout", return_value=asyncio.timeout(0)), pytest.raises(TimeoutError):
+        await call.run()
+
+    assert sock.sent == [{"event_type": "interaction.complete"}]
+    span = tracer.start_span.return_value
+    span.end.assert_called_once()
+    span.set_attribute.assert_any_call("llm.token_count.prompt", 242)

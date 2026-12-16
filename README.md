@@ -116,6 +116,9 @@ build with `--build-arg VENDOR=gemini_duplex` and supply `GEMINI_API_KEY` at run
 The defaults are `VAMOS_GEMINI_MODEL=gemini-live-duplex-1` and `VAMOS_GEMINI_VOICE=Puck`.
 Keep sending PCM during silence. The model can listen and speak during a tool call,
 and the existing outbound gate gives the callee the first word.
+After hang-up, Remi sends `interaction.complete` and waits up to five seconds
+for the final acknowledgement. A timeout surfaces as a provider error. The
+trace keeps the last cumulative usage the model reported.
 
 Remi needs its world to do anything useful: a Postgres collections database at
 `DATABASE_URL`, a Fineract ledger at `FINERACT_API_BASE`, and PayNearMe for
