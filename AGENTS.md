@@ -48,7 +48,7 @@ vamos_voice/                      # the framework: never imports an agent
   providers/                      # the vendor seam and the vendors
     base.py realtime_protocol.py wire.py hosted.py
     openai_realtime/  grok_voice/     # Realtime protocol: OpenAI natively, Grok as a dialect
-    gemini_live/  gpt_live/  pipecat/
+    gemini_live/  gemini_duplex/  gpt_live/  pipecat/
     deepgram/  elevenlabs/  fluxions/ # managed voice agents: the vendor runs STT+LLM+TTS, tools client-side
     cascade.py silero.py openai_chat.py data/   # the in-pod cascade (STT -> LLM -> TTS) and its Silero VAD
     mistral/  huggingface/  grok_cascade/       # cascades: the vendor's legs on cascade.py
@@ -86,6 +86,7 @@ pyproject.toml  uv.lock           # one package; one extra per agent and per ven
 │ openai_realtime → RealtimeProtocolProvider (GA protocol, once)     │
 │ grok_voice      → RealtimeProtocolProvider (xAI dialect)           │
 │ gemini_live     → raw Gemini Live protocol                         │
+│ gemini_duplex   → Live Interactions WebSocket                      │
 │ gpt_live        → GPT-Live live sessions + Responses delegation    │
 │ pipecat         → Pipecat STT → OpenAI LLM → TTS                   │
 │ deepgram        → Deepgram Voice Agent (nova-3, managed LLM, aura) │
@@ -421,6 +422,18 @@ pin it in a test. Never send a frame the vendor documents as unsupported: an
 | Callee-spoke signal | `input_audio_buffer.committed` | same | first input transcription | first non-empty `session.input_transcript.delta` | first user transcript |
 | Language (every VAmoS call is English) | transcription `language: "en"` | transcription `language_hint: "en"`; no setting for the spoken language (the prompt holds it) | transcription `languageCodes: ["en"]`; native-audio models choose the spoken language themselves and take no `languageCode` (the prompt holds it) | **none** documented (the prompt holds it) | `Language.EN` on Deepgram STT, OpenAI STT and Cartesia TTS (OpenAI's speech endpoint takes none) |
 
+`gemini_duplex` uses Live Interactions. Its `interaction.create` carries
+the same tool schemas as flat function declarations and the agent-first note
+in the system instruction when applicable. On callee-first calls, the provider
+starts with 400 ms of zero PCM, then sends one silent 20 ms frame every
+400 ms until `output.audio.start`. It ignores informational `step.*` and status
+events during startup. The server allows nine seconds for the entire
+handshake. Acceptance starts the call clock and live audio. The first user
+transcript start opens the callee gate. Input is continuous 16 kHz PCM16 including silence,
+output is continuous 24 kHz. The model handles turn taking without a VAD
+setting, interruption event or context truncation. Tool calls run in order
+on a separate task while both audio streams continue. The voice uses `en-US`.
+
 Managed voice agents (the vendor runs STT, the LLM and TTS; tools are
 client-side over the same socket):
 
@@ -580,8 +593,9 @@ Vendors:
 | `VAMOS_GROK_MODEL` / `VAMOS_GROK_VOICE` | grok_voice | Defaults `grok-voice-think-fast-2.0` / `eve`. Transcription is fixed to `grok-transcribe` (the only model xAI documents). |
 | `OPENAI_API_KEY` | gpt_live | Required; the OpenAI project must have GPT-Live access (otherwise `session.start` fails with "Voice session access denied"). |
 | `VAMOS_GPT_LIVE_MODEL` / `VAMOS_GPT_LIVE_BACKEND_MODEL` / `VAMOS_GPT_LIVE_VOICE` | gpt_live | Defaults `gpt-live-1` / `gpt-5.6-terra` (the Responses model tool use is delegated to, as in the VAmoS Energy GPT-Live candidate) / `marin`. |
-| `GEMINI_API_KEY` | gemini_live | Gemini **Developer API** key. Required. |
+| `GEMINI_API_KEY` | gemini_live, gemini_duplex | Gemini **Developer API** key. Required. |
 | `VAMOS_GEMINI_MODEL` / `VAMOS_GEMINI_VOICE` | gemini_live | Defaults `gemini-2.5-flash-native-audio-preview-12-2025` / `Puck`. |
+| `VAMOS_GEMINI_MODEL` / `VAMOS_GEMINI_VOICE` | gemini_duplex | Defaults `gemini-live-duplex-1` / `Puck`. |
 | `VAMOS_PIPECAT_STT` / `VAMOS_PIPECAT_TTS` | pipecat | `deepgram` (default) or `openai` / `openai` (default) or `cartesia`. |
 | `VAMOS_PIPECAT_LLM_MODEL` | pipecat | Default `gpt-4.1-mini`. |
 | `DEEPGRAM_API_KEY` / `VAMOS_DEEPGRAM_MODEL` | pipecat + deepgram | Key required; model default `nova-3-general`. |
@@ -655,6 +669,7 @@ the trace shows the reads' results in the session instructions.
 | `grok_voice` | `openai-realtime` | The Realtime adapter, which already reads Grok's dialect (top-level `turn_detection`, no `output_item.added`, no `response.done` for a response cancelled by speech). | `grok-transcribe` on, or the caller is missing from the trace. |
 | `gpt_live` | `gpt-live` | Same hook: system and model from `session.start`, tools from `session.delegation.responses.tools`, tool calls from nested `response.output_item.done`, results from `response.item.create`, both speakers from timed transcript deltas. | Tools only on the delegation backend; results only via `response.item.create`. An opening instruction is `session.instructions.append` and never appears as the caller. |
 | `gemini_live` | `gemini-live` | Same hook; camelCase setup/toolCall/toolResponse frames. | **Developer API only** (function calls carry `id`s; Vertex omits them). Opening notes appear as labelled `user` turns. |
+| `gemini_duplex` | none | Native OpenInference spans for final captions, calls and results. | Cumulative usage is counted once per session. Tool fields marked `redact` are masked in call arguments. |
 | `pipecat` | none (omit) | The LLM runs in-process through the `openai` SDK, which the bundle instruments (OpenInference `OpenAIInstrumentor`): each completion is an LLM span with tool calls; results arrive in the next request. | Keep LLM calls on the `openai` SDK. |
 | `deepgram` | `deepgram-voice-agent` | Same hook: system, tools and model from `Settings`, speech from `ConversationText`, calls from `FunctionCallRequest`, results from `FunctionCallResponse`. | Keep the raw protocol on `wire.connect_websocket`. |
 | `elevenlabs` | `elevenlabs-convai` | Same hook: the system prompt from the `conversation_initiation_client_data` override (tools live on the stored agent, so the trace has no tool schemas), `user_transcript`, `agent_response`, `client_tool_call` / `client_tool_result`. | The raw protocol (not the SDK); the prompt override is always sent. |
@@ -728,6 +743,7 @@ Bench candidate (one per agent x vendor; Remi on OpenAI Realtime shown):
 |---|---|---|---|
 | `openai_realtime` | `openai-realtime` | `OPENAI_API_KEY` | `VAMOS_OPENAI_REALTIME_MODEL` (e.g. `gpt-realtime-2.1`, as Riley/Rory) |
 | `gemini_live` | `gemini-live` | `GEMINI_API_KEY` | `VAMOS_GEMINI_MODEL` (e.g. `gemini-3.8-live`, as Riley/Rory) |
+| `gemini_duplex` | none | `GEMINI_API_KEY` | `VAMOS_GEMINI_MODEL` (defaults to `gemini-live-duplex-1`) |
 | `grok_voice` | `openai-realtime` | `XAI_API_KEY` | `VAMOS_GROK_MODEL` (e.g. `grok-voice-think-fast-2.0`, as Riley "Grok Voice"), optional `VAMOS_GROK_VOICE` |
 | `gpt_live` | `gpt-live` | `OPENAI_API_KEY` (a project with GPT-Live access) | `VAMOS_GPT_LIVE_MODEL` (`gpt-live-1`), `VAMOS_GPT_LIVE_BACKEND_MODEL` (e.g. `gpt-5.6-terra`, as Rory "OpenAI GPT-Live 1"), optional `VAMOS_GPT_LIVE_VOICE` |
 | `pipecat` | omit | `OPENAI_API_KEY`, `DEEPGRAM_API_KEY` (plus `CARTESIA_API_KEY` for Cartesia) | `VAMOS_PIPECAT_TTS`, `VAMOS_CARTESIA_VOICE_ID` when using Cartesia |
@@ -821,6 +837,7 @@ uv run ruff check . && uv run ruff format --check .
 - `tests/test_parity.py`: agents x vendors, on the frames each provider sends, including
   Remi's screen pop (reads before any vendor frame, section in the setup, no secrets, no
   forced tool choice, gates past the reads).
+- `tests/test_gemini_duplex.py` covers simultaneous audio and tool execution, redacted arguments, API errors, final captions and cumulative usage.
 - `tests/test_grok_voice.py`, `tests/test_gpt_live.py`, `tests/test_gemini_live.py`: each vendor's own
   frame translation (session shape, the screen pop in both GPT-Live instruction sets,
   barge-in, end of call, Gemini's `toolCallCancellation`),

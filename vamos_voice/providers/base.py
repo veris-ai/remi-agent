@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any, ClassVar, Protocol, Self
 
 from fastapi import APIRouter
+from starlette.responses import Response
 from starlette.websockets import WebSocket, WebSocketDisconnect, WebSocketState
 
 from ..audio import pcm_ms
@@ -110,11 +111,18 @@ class CallerLine:
         self.closed = False
         #: The caller hung up in-band (``{"type": "end"}``), as opposed to dropping the socket.
         self.caller_ended = False
+        self.on_accept: Callable[[], None] | None = None
         #: Called once, at once, when the caller hangs up or the socket drops (the server points it
         #: at ``CallSession.caller_gone``, so the agent's record never waits for vendor teardown).
         self.on_caller_gone: Callable[[], None] | None = None
         self._hung_up = False
         self._gone_reported = False
+
+    async def accept(self) -> None:
+        await self.websocket.accept()
+        if self.on_accept is not None:
+            self.on_accept()
+            self.on_accept = None
 
     async def receive(self) -> bytes | None:
         """The next audio frame, or None once the caller hangs up."""
@@ -167,6 +175,11 @@ class CallerLine:
     async def close(self) -> None:
         """Hang up: the framing's end message (json; not echoed to a caller who sent ``end``),
         then a normal (1000) close."""
+        if self.websocket.application_state == WebSocketState.CONNECTING:
+            # Vendor setup failed before we answered the call.
+            self._hung_up = self.closed = True
+            await self.websocket.send_denial_response(Response(status_code=503))
+            return
         if self._hung_up or not self._connected():
             return
         self._hung_up = self.closed = True
@@ -432,6 +445,8 @@ class VoiceProvider(abc.ABC):
     #: Can the vendor be asked for an opening turn (``agent_first``)? A vendor that cannot
     #: (Cartesia Managed Agents) refuses an agent that speaks first at startup.
     opens_calls: ClassVar[bool] = True
+    #: On callee-first calls this provider accepts the socket itself once its audio stream is ready.
+    defer_callee_accept: ClassVar[bool] = False
 
     @classmethod
     @abc.abstractmethod

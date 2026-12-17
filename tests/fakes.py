@@ -170,9 +170,14 @@ class FakeLine:
         self.incoming: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.sent: list[bytes] = []
         self.closed = False
+        self.on_accept = None
         self.websocket = None
         self.framing = Framing.BINARY
         self.events = events
+
+    async def accept(self) -> None:
+        if self.events is not None:
+            self.events.append("accept")
 
     async def receive(self) -> bytes | None:
         frame = await self.incoming.get()
@@ -197,6 +202,10 @@ class ScriptedSession:
     """Records tool calls; end_call ends the call like the real session."""
 
     def __init__(self) -> None:
+        from vamos_voice.tools import ToolRegistry
+
+        self.registry = ToolRegistry()
+        self.state = object()
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.ended = False
 
