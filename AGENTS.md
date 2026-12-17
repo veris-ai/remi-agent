@@ -425,10 +425,11 @@ pin it in a test. Never send a frame the vendor documents as unsupported: an
 `gemini_duplex` uses Live Interactions. Its `interaction.create` carries
 the same tool schemas as flat function declarations and the agent-first note
 in the system instruction when applicable. On callee-first calls, the provider
-defers WebSocket acceptance until `output.audio.start` after sending a single
-500 ms block of zero PCM. This keeps the caller's audio clock from running
-during setup. The first user transcript start
-opens the callee gate. Input is continuous 16 kHz PCM16 including silence,
+starts with 400 ms of zero PCM, then sends one silent 20 ms frame every
+400 ms until `output.audio.start`. It ignores informational `step.*` and status
+events during startup. The server allows nine seconds for the entire
+handshake. Acceptance starts the call clock and live audio. The first user
+transcript start opens the callee gate. Input is continuous 16 kHz PCM16 including silence,
 output is continuous 24 kHz. The model handles turn taking without a VAD
 setting, interruption event or context truncation. Tool calls run in order
 on a separate task while both audio streams continue. The voice uses `en-US`.

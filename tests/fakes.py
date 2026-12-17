@@ -170,6 +170,7 @@ class FakeLine:
         self.incoming: asyncio.Queue[bytes | None] = asyncio.Queue()
         self.sent: list[bytes] = []
         self.closed = False
+        self.on_accept = None
         self.websocket = None
         self.framing = Framing.BINARY
         self.events = events

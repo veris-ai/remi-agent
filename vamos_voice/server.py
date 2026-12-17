@@ -21,6 +21,7 @@ down (a pod being stopped mid-call), before the agent's world clients close.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
@@ -51,6 +52,8 @@ from .session import CallSession
 
 logger = logging.getLogger(__name__)
 
+# Bench allows 10 seconds for the entire WebSocket handshake. Reserve one for the response.
+ANSWER_TIMEOUT_S = 9
 BUSY_CLOSE_CODE = 1013  # try again later
 AGENT_ENV = "VAMOS_AGENT"
 VENDOR_ENV = "VAMOS_VENDOR"
@@ -127,8 +130,6 @@ def create_app(
             await websocket.close(code=BUSY_CLOSE_CODE)
             return
         pod.busy = True
-        if agent.call_start.agent_opens or not provider.defer_callee_accept:
-            await websocket.accept()
         await run_call(agent, provider, turns, websocket, framing, pod.calls)
 
     return app
@@ -158,17 +159,30 @@ async def serve_call(
     ``{"type": "end"}``, then close 1000). ``calls`` holds the live session while the call runs,
     so a server shutting down can finalize it."""
     clock = CallClock(agent.call_time())
-    clock.start()
+    deferred = provider.defer_callee_accept and not agent.call_start.agent_opens
+    if not deferred:
+        await line.accept()
+        clock.start()
     session = CallSession(agent.open_call(clock), agent.tools, agent.gates)
     line.on_caller_gone = session.caller_gone
     if calls is not None:
         calls.add(session)
     call: CallRuntime | None = None
     try:
-        call = await call_runtime(agent, session, clock, turns, line)
-        await provider.run_call(call)
+        async with asyncio.timeout(ANSWER_TIMEOUT_S if deferred else None) as deadline:
+            if deferred:
+
+                def connected() -> None:
+                    deadline.reschedule(None)
+                    clock.start()
+
+                line.on_accept = connected
+            call = await call_runtime(agent, session, clock, turns, line)
+            await provider.run_call(call)
     except Exception:
         logger.exception("call failed in provider %s", provider.name)
+        if line.on_accept is not None and not line.closed:
+            await line.close()
     finally:
         await _finalize(agent, session)
         if calls is not None:

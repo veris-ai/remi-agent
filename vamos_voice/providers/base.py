@@ -111,6 +111,7 @@ class CallerLine:
         self.closed = False
         #: The caller hung up in-band (``{"type": "end"}``), as opposed to dropping the socket.
         self.caller_ended = False
+        self.on_accept: Callable[[], None] | None = None
         #: Called once, at once, when the caller hangs up or the socket drops (the server points it
         #: at ``CallSession.caller_gone``, so the agent's record never waits for vendor teardown).
         self.on_caller_gone: Callable[[], None] | None = None
@@ -119,6 +120,9 @@ class CallerLine:
 
     async def accept(self) -> None:
         await self.websocket.accept()
+        if self.on_accept is not None:
+            self.on_accept()
+            self.on_accept = None
 
     async def receive(self) -> bytes | None:
         """The next audio frame, or None once the caller hangs up."""
@@ -173,6 +177,7 @@ class CallerLine:
         then a normal (1000) close."""
         if self.websocket.application_state == WebSocketState.CONNECTING:
             # Vendor setup failed before we answered the call.
+            self._hung_up = self.closed = True
             await self.websocket.send_denial_response(Response(status_code=503))
             return
         if self._hung_up or not self._connected():

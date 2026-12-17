@@ -13,6 +13,7 @@ from starlette.testclient import WebSocketDenialResponse
 
 from vamos_voice.audio import Resampler
 from vamos_voice.call_start import callee_first
+from vamos_voice.context import CallClock
 from vamos_voice.providers.gemini_duplex import DuplexCall
 from vamos_voice.providers.gemini_duplex.trace import DuplexTrace
 from vamos_voice.server import create_app
@@ -153,7 +154,7 @@ async def test_hangup_timeout_keeps_the_last_usage_and_propagates():
     span.set_attribute.assert_any_call("llm.token_count.prompt", 242)
 
 
-async def test_callee_clock_starts_at_audio_ready_and_preserves_hello():
+async def test_prefill_runs_until_audio_ready_and_preserves_hello():
     events = []
     sock, line = FakeVendorSocket(), FakeLine(events)
     provider = duplex_call(sock)["provider"]
@@ -161,8 +162,9 @@ async def test_callee_clock_starts_at_audio_ready_and_preserves_hello():
     task = asyncio.create_task(provider.run_call(runtime(REMI, line)))
     await sock.wait_for(script.is_setup)
     sock.push({"event_type": "interaction.created"})
-    prefill = await sock.wait_for(lambda f: f["event_type"] == "input.audio.append")
-    assert base64.b64decode(prefill["data"]) == bytes(16_000)
+    await sock.wait_for(lambda f: len(sock.sent) >= 3)
+    assert base64.b64decode(sock.sent[1]["data"]) == bytes(12_800)
+    assert base64.b64decode(sock.sent[2]["data"]) == bytes(640)
     assert events == []
     sock.push({"event_type": "interaction.status_update", "usage": {"total_input_tokens": 40}})
     sock.push({"event_type": "output.audio.start", "stream_id": "out_0"})
@@ -170,6 +172,8 @@ async def test_callee_clock_starts_at_audio_ready_and_preserves_hello():
     frame = await sock.wait_for(script.is_caller_audio)
     assert events == ["accept"]
     assert base64.b64decode(frame["data"]) == Resampler(24000, 16000).process(HELLO)
+    await asyncio.sleep(0.45)
+    assert sock.sent[-1] == frame, "the silent sender must stop before forwarding the caller"
     await line.incoming.put(None)
     await asyncio.wait_for(task, 3)
 
@@ -188,12 +192,56 @@ def test_failed_prefill_rejects_the_call_before_the_callee_connects():
     assert agent.calls[0].finalized
 
 
-async def test_stalled_audio_start_never_opens_the_caller_line():
-    events = []
+def test_step_echo_and_status_before_audio_start_do_not_advance_the_call_clock():
+    agent = recording_agent()
+    agent.call_start = callee_first()
     sock = FakeVendorSocket()
-    trace = Mock(usage={})
-    call = DuplexCall(sock, runtime(REMI, FakeLine(events)), trace)
-    with patch("asyncio.timeout", return_value=asyncio.timeout(0)), pytest.raises(TimeoutError):
-        await call.run()
-    assert events == []
-    trace.close.assert_called_once()
+    provider = duplex_call(sock)["provider"]
+    clock = CallClock(agent.call_time(), monotonic=Mock(return_value=4.0))
+    sock.push({"event_type": "interaction.created"})
+    sock.push({"event_type": "step.delta"})
+    sock.push({"event_type": "interaction.status_update"})
+    sock.push({"event_type": "output.audio.start", "stream_id": "out_0"})
+    recv = sock.recv
+
+    async def receive():
+        frame = await recv()
+        if json.loads(frame)["event_type"] == "output.audio.start":
+            clock.monotonic.return_value = 8.0
+        return frame
+
+    sock.recv = receive
+    DuplexScript(sock).tool_calls("end_call")
+    with (
+        patch("vamos_voice.server.CallClock", return_value=clock),
+        TestClient(create_app(agent, provider)) as client,
+        client.websocket_connect("/voice") as ws,
+    ):
+        clock.monotonic.return_value = 9.0
+        assert ws.receive()["type"] == "websocket.close"
+        assert agent.calls[0].clock.elapsed.total_seconds() == 1
+
+
+@pytest.mark.parametrize("stage", ["screen_pop", "audio_start"])
+def test_handshake_deadline_rejects_stalled_setup_and_keeps_clock_frozen(stage):
+    agent = recording_agent()
+    agent.call_start = callee_first()
+    sock = FakeVendorSocket()
+    provider = duplex_call(sock)["provider"]
+    sock.push({"event_type": "interaction.created"})
+    if stage == "screen_pop":
+
+        async def stall(call):
+            await asyncio.Event().wait()
+
+        agent.screen_pop = stall
+    with (
+        patch("vamos_voice.server.ANSWER_TIMEOUT_S", 0.05),
+        TestClient(create_app(agent, provider)) as client,
+    ):
+        with pytest.raises(WebSocketDenialResponse) as denial, client.websocket_connect("/voice"):
+            pytest.fail("the caller connected before Duplex was ready")
+        assert denial.value.status_code == 503
+    assert bool(sock.sent) == (stage == "audio_start")
+    assert agent.calls[0].clock.elapsed.total_seconds() == 0
+    assert agent.calls[0].finalized

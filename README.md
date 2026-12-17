@@ -115,9 +115,11 @@ For [Gemini Live Duplex 1](https://ai.google.dev/gemini-api/docs/live-api/duplex
 build with `--build-arg VENDOR=gemini_duplex` and supply `GEMINI_API_KEY` at runtime.
 The defaults are `VAMOS_GEMINI_MODEL=gemini-live-duplex-1` and `VAMOS_GEMINI_VOICE=Puck`.
 On outbound calls, Remi reads the account and opens the Gemini session before
-accepting the caller's WebSocket. A single 500 ms block of silent PCM starts
-Gemini's audio stream. Remi accepts the call on `output.audio.start`. This
-adds time to the handshake and keeps setup from delaying every reply.
+accepting the caller's WebSocket. Remi starts the stream with 400 ms of
+silent PCM and sends a silent 20 ms frame every 400 ms until Gemini signals
+`output.audio.start`. It then stops the keepalive and switches to caller audio.
+This adds time to the handshake and keeps setup from delaying every reply.
+Setup has nine seconds in total. The call clock starts when the socket opens.
 Keep sending PCM during silence. The model can listen and speak during a tool call,
 and the existing outbound gate gives the callee the first word.
 After hang-up, Remi sends `interaction.complete` and waits up to five seconds

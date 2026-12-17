@@ -71,14 +71,20 @@ class GeminiDuplexProvider(VoiceProvider):
 
     async def run_call(self, call: CallRuntime) -> None:
         async with self.connect(ENDPOINT, {"x-goog-api-key": self._api_key}) as ws:
-            config = self.setup_message(call.setup)
-            await ws.send(json.dumps(config))
-            async with asyncio.timeout(5):
-                created = json.loads(await ws.recv())
-            if created["event_type"] != "interaction.created":
-                raise RuntimeError(f"Duplex setup failed: {created}")
-            logger.info("Gemini Duplex connected model=%s voice=%s", self.model, self.voice)
-            await DuplexCall(ws, call, DuplexTrace(config)).run()
+            try:
+                config = self.setup_message(call.setup)
+                await ws.send(json.dumps(config))
+                async with asyncio.timeout(5):
+                    created = json.loads(await ws.recv())
+                if created["event_type"] != "interaction.created":
+                    raise RuntimeError(f"Duplex setup failed: {created}")
+                logger.info("Gemini Duplex connected model=%s voice=%s", self.model, self.voice)
+                await DuplexCall(ws, call, DuplexTrace(config)).run()
+            except (Exception, asyncio.CancelledError):
+                # Answer a failed handshake before the vendor socket's close handshake.
+                if call.line.on_accept is not None:
+                    await call.line.close()
+                raise
 
 
 class DuplexCall:
@@ -92,18 +98,23 @@ class DuplexCall:
         data = base64.b64encode(pcm).decode()
         await self.ws.send(json.dumps({"event_type": "input.audio.append", "data": data}))
 
-    async def answer(self) -> None:
-        # interaction.created precedes audio prefill. A single 500 ms silent block
-        # starts output without buffering the caller behind that work. Once the
-        # caller connects, both continuous streams can run on the same clock.
-        async with asyncio.timeout(7):
-            await self.send_audio(bytes(16_000))  # 16 kHz PCM16
+    async def prefill(self) -> None:
+        # No caller is connected yet. Start the audio stream, then send one
+        # silent 20 ms phone frame per keepalive. Feeding several seconds of
+        # artificial call time here can make Gemini start its greeting early.
+        await self.send_audio(bytes(12_800))  # 400 ms of 16 kHz PCM16
+        while True:
+            await asyncio.sleep(0.4)
+            await self.send_audio(bytes(640))
+
+    async def wait_for_audio(self) -> None:
+        while True:
             event = await self.receive()
-            while event["event_type"] == "interaction.status_update":
-                event = await self.receive()
-            if event["event_type"] != "output.audio.start":
-                raise RuntimeError(f"Expected Duplex audio start, got {event['event_type']}")
-        await self.call.line.accept()
+            kind = event["event_type"]
+            if kind == "output.audio.start":
+                return
+            if kind != "interaction.status_update" and not kind.startswith("step."):
+                raise RuntimeError(f"Expected Duplex audio start, got {kind}")
 
     async def forward(self, frame: bytes) -> None:
         self.buf.extend(self.resampler.process(frame))
@@ -115,7 +126,9 @@ class DuplexCall:
         self.call.inbound.bind(self.forward)
         try:
             if not self.call.setup.start_policy.agent_opens:
-                await self.answer()
+                # Stop the silent sender before handing the stream to live caller audio.
+                await run_until_first_done(prefill=self.prefill(), ready=self.wait_for_audio())
+                await self.call.line.accept()
             await run_until_first_done(
                 caller=self.call.inbound.run(), vendor=self.events(), tools=self.tools()
             )
