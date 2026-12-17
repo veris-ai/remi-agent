@@ -35,6 +35,7 @@ class DuplexToolFormat:
 
 class GeminiDuplexProvider(VoiceProvider):
     name = "gemini_duplex"
+    defer_callee_accept = True
     trace_adapter = None  # Emits its own OpenInference messages.
     required_env = ("GEMINI_API_KEY",)
     tool_format = DuplexToolFormat()
@@ -72,7 +73,8 @@ class GeminiDuplexProvider(VoiceProvider):
         async with self.connect(ENDPOINT, {"x-goog-api-key": self._api_key}) as ws:
             config = self.setup_message(call.setup)
             await ws.send(json.dumps(config))
-            created = json.loads(await ws.recv())
+            async with asyncio.timeout(5):
+                created = json.loads(await ws.recv())
             if created["event_type"] != "interaction.created":
                 raise RuntimeError(f"Duplex setup failed: {created}")
             logger.info("Gemini Duplex connected model=%s voice=%s", self.model, self.voice)
@@ -86,16 +88,34 @@ class DuplexCall:
         self.buf = bytearray()
         self.calls: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
 
+    async def send_audio(self, pcm: bytes | bytearray) -> None:
+        data = base64.b64encode(pcm).decode()
+        await self.ws.send(json.dumps({"event_type": "input.audio.append", "data": data}))
+
+    async def answer(self) -> None:
+        # interaction.created precedes audio prefill. A single 320 ms silent block
+        # starts output without buffering the caller behind that work. Once the
+        # caller connects, both continuous streams can run on the same clock.
+        async with asyncio.timeout(5):
+            await self.send_audio(bytes(320 * 32))  # 16 kHz PCM16
+            event = await self.receive()
+            while event["event_type"] == "interaction.status_update":
+                event = await self.receive()
+            if event["event_type"] != "output.audio.start":
+                raise RuntimeError(f"Expected Duplex audio start, got {event['event_type']}")
+        await self.call.line.accept()
+
     async def forward(self, frame: bytes) -> None:
         self.buf.extend(self.resampler.process(frame))
         if len(self.buf) >= 3200:  # 100 ms of 16 kHz PCM16
-            data = base64.b64encode(self.buf).decode()
-            await self.ws.send(json.dumps({"event_type": "input.audio.append", "data": data}))
+            await self.send_audio(self.buf)
             self.buf.clear()
 
     async def run(self) -> None:
         self.call.inbound.bind(self.forward)
         try:
+            if not self.call.setup.start_policy.agent_opens:
+                await self.answer()
             await run_until_first_done(
                 caller=self.call.inbound.run(), vendor=self.events(), tools=self.tools()
             )

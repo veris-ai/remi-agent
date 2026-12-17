@@ -174,6 +174,10 @@ class FakeLine:
         self.framing = Framing.BINARY
         self.events = events
 
+    async def accept(self) -> None:
+        if self.events is not None:
+            self.events.append("accept")
+
     async def receive(self) -> bytes | None:
         frame = await self.incoming.get()
         if frame is None:

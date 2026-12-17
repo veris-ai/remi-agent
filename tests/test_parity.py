@@ -628,6 +628,7 @@ class DuplexScript:
 
     def ready(self):
         self.sock.push({"event_type": "interaction.created", "interaction_id": "test"})
+        self.sock.push({"event_type": "output.audio.start", "stream_id": "out_0"})
 
     def audio(self):
         self.sock.push(
@@ -671,7 +672,9 @@ class DuplexScript:
         }
 
     is_setup = staticmethod(lambda f: f["event_type"] == "interaction.create")
-    is_caller_audio = staticmethod(lambda f: f["event_type"] == "input.audio.append")
+    is_caller_audio = staticmethod(
+        lambda f: f["event_type"] == "input.audio.append" and any(base64.b64decode(f["data"]))
+    )
     is_request = staticmethod(lambda f: "[Call system note," in f.get("system_instruction", ""))
 
     @staticmethod

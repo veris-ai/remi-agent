@@ -8,12 +8,17 @@ import json
 from unittest.mock import Mock, patch
 
 import pytest
+from fastapi.testclient import TestClient
+from starlette.testclient import WebSocketDenialResponse
 
 from vamos_voice.audio import Resampler
+from vamos_voice.call_start import callee_first
 from vamos_voice.providers.gemini_duplex import DuplexCall
 from vamos_voice.providers.gemini_duplex.trace import DuplexTrace
+from vamos_voice.server import create_app
 
-from .fakes import HELLO, REMI, FakeLine, FakeVendorSocket, ScriptedSession, runtime
+from .fakes import FAKE_INBOUND, HELLO, REMI, FakeLine, FakeVendorSocket, ScriptedSession, runtime
+from .test_framing import recording_agent
 from .test_parity import DuplexScript, duplex_call
 
 
@@ -133,7 +138,7 @@ async def test_hangup_timeout_keeps_the_last_usage_and_propagates():
     sock, line, tracer = FakeVendorSocket(), FakeLine(), Mock()
     with patch("vamos_voice.providers.gemini_duplex.trace.trace.get_tracer", return_value=tracer):
         trace = DuplexTrace({"model": "gemini-live-duplex-1", "system_instruction": "test", "tools": []})
-    call = DuplexCall(sock, runtime(REMI, line), trace)
+    call = DuplexCall(sock, runtime(FAKE_INBOUND, line), trace)
     sock.push({"event_type": "interaction.status_update", "usage": {"total_input_tokens": 242}})
     await call.receive()
 
@@ -146,3 +151,38 @@ async def test_hangup_timeout_keeps_the_last_usage_and_propagates():
     span = tracer.start_span.return_value
     span.end.assert_called_once()
     span.set_attribute.assert_any_call("llm.token_count.prompt", 242)
+
+
+async def test_callee_clock_starts_at_audio_ready_and_preserves_hello():
+    events = []
+    sock, line = FakeVendorSocket(), FakeLine(events)
+    provider = duplex_call(sock)["provider"]
+    script = DuplexScript(sock)
+    task = asyncio.create_task(provider.run_call(runtime(REMI, line)))
+    await sock.wait_for(script.is_setup)
+    sock.push({"event_type": "interaction.created"})
+    prefill = await sock.wait_for(lambda f: f["event_type"] == "input.audio.append")
+    assert base64.b64decode(prefill["data"]) == bytes(10240)
+    assert events == []
+    sock.push({"event_type": "interaction.status_update", "usage": {"total_input_tokens": 40}})
+    sock.push({"event_type": "output.audio.start", "stream_id": "out_0"})
+    await line.incoming.put(HELLO)
+    frame = await sock.wait_for(script.is_caller_audio)
+    assert events == ["accept"]
+    assert base64.b64decode(frame["data"]) == Resampler(24000, 16000).process(HELLO)
+    await line.incoming.put(None)
+    await asyncio.wait_for(task, 3)
+
+
+def test_failed_prefill_rejects_the_call_before_the_callee_connects():
+    agent = recording_agent()
+    agent.call_start = callee_first()
+    sock = FakeVendorSocket()
+    provider = duplex_call(sock)["provider"]
+    sock.push({"event_type": "interaction.created"})
+    sock.push({"event_type": "error", "error": {"code": "quota_exceeded"}})
+    with TestClient(create_app(agent, provider)) as client:
+        with pytest.raises(WebSocketDenialResponse) as denial, client.websocket_connect("/voice"):
+            pytest.fail("the caller connected before Duplex was ready")
+        assert denial.value.status_code == 503
+    assert agent.calls[0].finalized

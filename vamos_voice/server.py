@@ -127,7 +127,8 @@ def create_app(
             await websocket.close(code=BUSY_CLOSE_CODE)
             return
         pod.busy = True
-        await websocket.accept()
+        if agent.call_start.agent_opens or not provider.defer_callee_accept:
+            await websocket.accept()
         await run_call(agent, provider, turns, websocket, framing, pod.calls)
 
     return app
