@@ -72,7 +72,11 @@ async def test_live_audio_during_tool_execution_and_redacted_trace():
             "result": {"error": "refused"},
         }
         script.tool_calls("end_call")
+        await sock.wait_for(lambda f: f["event_type"] == "function_result" and f["name"] == "end_call")
+        before = len(line.sent)
+        script.audio()
         await asyncio.wait_for(task, 3)
+        assert len(line.sent) > before
 
     assert session.calls == [("add_payment_method", args), ("end_call", {})]
     assert line.closed

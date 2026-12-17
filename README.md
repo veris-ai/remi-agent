@@ -122,6 +122,9 @@ This adds time to the handshake and keeps setup from delaying every reply.
 Setup has nine seconds in total. The call clock starts when the socket opens.
 Keep sending PCM during silence. The model can listen and speak during a tool call,
 and the existing outbound gate gives the callee the first word.
+Gemini can still be speaking when it requests a transfer or ends a call.
+Remi waits for one second of quiet from Gemini, up to 15 seconds, then
+drains queued audio and applies the usual transfer grace period.
 After hang-up, Remi sends `interaction.complete` and waits up to five seconds
 for the final acknowledgement. A timeout surfaces as a provider error. The
 trace keeps the last cumulative usage the model reported.

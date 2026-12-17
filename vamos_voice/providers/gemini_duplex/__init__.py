@@ -18,6 +18,7 @@ from typing import Any, Self
 from vamos_voice.audio import CHANNEL_RATE_HZ, Resampler
 from vamos_voice.providers.base import CallRuntime, SessionSetup, VoiceProvider
 from vamos_voice.providers.gemini_live import GeminiToolFormat
+from vamos_voice.providers.hosted import hang_up_after_last_words
 from vamos_voice.providers.wire import Connect, connect_websocket, run_until_first_done
 from vamos_voice.tools import ToolSpec
 
@@ -187,7 +188,8 @@ class DuplexCall:
                 )
             )
             if self.call.session.ended:
-                await self.call.hang_up()
+                # Duplex can still be streaming the last sentence when a terminal tool runs.
+                await hang_up_after_last_words(self.call)
                 return
 
 
