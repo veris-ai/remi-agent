@@ -93,11 +93,11 @@ class DuplexCall:
         await self.ws.send(json.dumps({"event_type": "input.audio.append", "data": data}))
 
     async def answer(self) -> None:
-        # interaction.created precedes audio prefill. A single 320 ms silent block
+        # interaction.created precedes audio prefill. A single 500 ms silent block
         # starts output without buffering the caller behind that work. Once the
         # caller connects, both continuous streams can run on the same clock.
-        async with asyncio.timeout(5):
-            await self.send_audio(bytes(320 * 32))  # 16 kHz PCM16
+        async with asyncio.timeout(7):
+            await self.send_audio(bytes(16_000))  # 16 kHz PCM16
             event = await self.receive()
             while event["event_type"] == "interaction.status_update":
                 event = await self.receive()

@@ -162,7 +162,7 @@ async def test_callee_clock_starts_at_audio_ready_and_preserves_hello():
     await sock.wait_for(script.is_setup)
     sock.push({"event_type": "interaction.created"})
     prefill = await sock.wait_for(lambda f: f["event_type"] == "input.audio.append")
-    assert base64.b64decode(prefill["data"]) == bytes(10240)
+    assert base64.b64decode(prefill["data"]) == bytes(16_000)
     assert events == []
     sock.push({"event_type": "interaction.status_update", "usage": {"total_input_tokens": 40}})
     sock.push({"event_type": "output.audio.start", "stream_id": "out_0"})
@@ -186,3 +186,14 @@ def test_failed_prefill_rejects_the_call_before_the_callee_connects():
             pytest.fail("the caller connected before Duplex was ready")
         assert denial.value.status_code == 503
     assert agent.calls[0].finalized
+
+
+async def test_stalled_audio_start_never_opens_the_caller_line():
+    events = []
+    sock = FakeVendorSocket()
+    trace = Mock(usage={})
+    call = DuplexCall(sock, runtime(REMI, FakeLine(events)), trace)
+    with patch("asyncio.timeout", return_value=asyncio.timeout(0)), pytest.raises(TimeoutError):
+        await call.run()
+    assert events == []
+    trace.close.assert_called_once()
