@@ -108,9 +108,18 @@ class GptLiveProvider(VoiceProvider):
     tool_format = RealtimeToolFormat()
     connect: Connect = staticmethod(connect_websocket)
 
-    def __init__(self, api_key: str, model: str, backend_model: str, voice: str) -> None:
+    def __init__(
+        self,
+        api_key: str,
+        model: str,
+        backend_model: str,
+        voice: str,
+        backend_reasoning_effort: str | None = None,
+    ) -> None:
         self._api_key = api_key
         self.model, self.backend_model, self.voice = model, backend_model, voice
+        #: None sends no effort: the backend runs at the API's default.
+        self.backend_reasoning_effort = backend_reasoning_effort
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> Self:
@@ -119,27 +128,28 @@ class GptLiveProvider(VoiceProvider):
             model=env.get("VAMOS_GPT_LIVE_MODEL") or DEFAULT_MODEL,
             backend_model=env.get("VAMOS_GPT_LIVE_BACKEND_MODEL") or DEFAULT_BACKEND_MODEL,
             voice=env.get("VAMOS_GPT_LIVE_VOICE") or DEFAULT_VOICE,
+            backend_reasoning_effort=env.get("VAMOS_GPT_LIVE_BACKEND_REASONING_EFFORT") or None,
         )
 
     def session_start(self, setup: SessionSetup) -> dict[str, Any]:
         """The one ``session.start``."""
+        responses: dict[str, Any] = {
+            "model": self.backend_model,
+            "instructions": BACKEND_PREAMBLE + setup.instructions,
+            "tools": self.tool_format.convert(setup.tools),
+            "tool_choice": "auto",
+            # One call per run, answered before the next: a call may depend on the last result.
+            "parallel_tool_calls": False,
+        }
+        if self.backend_reasoning_effort:
+            responses["reasoning"] = {"effort": self.backend_reasoning_effort}
         return {
             "type": "session.start",
             "session": {
                 "model": self.model,
                 "instructions": live_instructions(setup),
                 "audio": {"format": {"type": "audio/pcm", "rate": RATE_HZ}, "output": {"voice": self.voice}},
-                "delegation": {
-                    "type": "responses",
-                    "responses": {
-                        "model": self.backend_model,
-                        "instructions": BACKEND_PREAMBLE + setup.instructions,
-                        "tools": self.tool_format.convert(setup.tools),
-                        "tool_choice": "auto",
-                        # One call per run, answered before the next: a call may depend on the last result.
-                        "parallel_tool_calls": False,
-                    },
-                },
+                "delegation": {"type": "responses", "responses": responses},
             },
         }
 
