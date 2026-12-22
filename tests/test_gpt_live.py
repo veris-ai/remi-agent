@@ -68,6 +68,21 @@ def test_session_start_puts_tools_on_the_backend() -> None:
     assert [t["name"] for t in backend["tools"]] == [t.name for t in setup.tools]
     assert backend["tool_choice"] == "auto"
     assert backend["parallel_tool_calls"] is False
+    assert "reasoning" not in backend, "no effort set: the backend runs at the API's default"
+
+
+def test_a_set_backend_effort_goes_to_the_backend() -> None:
+    provider = GptLiveProvider.from_env(
+        {"OPENAI_API_KEY": "sk", "VAMOS_GPT_LIVE_BACKEND_REASONING_EFFORT": "high"}
+    )
+    backend = provider.session_start(REMI.setup())["session"]["delegation"]["responses"]
+    assert backend["reasoning"] == {"effort": "high"}
+    assert (
+        "reasoning"
+        not in GptLiveProvider.from_env({"OPENAI_API_KEY": "sk"}).session_start(REMI.setup())["session"][
+            "delegation"
+        ]["responses"]
+    )
 
 
 def test_the_live_model_is_told_which_actions_the_backend_carries_out() -> None:
